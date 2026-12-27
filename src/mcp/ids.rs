@@ -44,13 +44,14 @@ impl ResourceKind {
             return Err(ToolError::InvalidArguments);
         }
         let hex = id.strip_prefix(prefix).ok_or(ToolError::InvalidArguments)?;
-        let pairs = hex.as_bytes().chunks_exact(2);
-        if hex.is_empty() || !pairs.remainder().is_empty() {
+        if hex.is_empty() {
             return Err(ToolError::InvalidArguments);
         }
-        let mut key = Vec::with_capacity(pairs.len());
-        for pair in pairs {
-            key.push((digit(pair[0])? << 4) | digit(pair[1])?);
+        let mut key = Vec::with_capacity(hex.len() / 2);
+        let mut digits = hex.bytes();
+        while let Some(high) = digits.next() {
+            let low = digits.next().ok_or(ToolError::InvalidArguments)?;
+            key.push((digit(high)? << 4) | digit(low)?);
         }
         Ok(UntrustedKey(key))
     }
