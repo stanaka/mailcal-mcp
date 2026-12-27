@@ -1,3 +1,5 @@
+pub mod config;
+
 use std::{env, process::ExitCode};
 
 fn main() -> ExitCode {
