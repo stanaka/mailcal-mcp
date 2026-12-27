@@ -48,17 +48,26 @@ a new destination. Never forward the MCP bearer token upstream.
 ### Client to transport
 
 - **stdio** — the owning client controls the pipes. Reserve stdout for MCP.
-- **Streamable HTTP** — bind to loopback by default. Require explicit configuration
-  for wider exposure. Reject untrusted Origin values even with a valid token.
-  When bearer authentication is enabled, load the token like other secrets and
-  reject missing or invalid tokens on every request, including probes. Permit a
-  local non-browser probe without Origin under the same authentication rules.
-- **Unix stream** — use newline-delimited stdio framing without HTTP. Restrict
-  the parent directory and socket access (default mode `0660`). Verify ownership
+- **Streamable HTTP** — default to loopback. Non-loopback binding requires
+  explicit configuration and either a trusted network restricted to authorized
+  clients or a TLS boundary that authenticates clients and prevents direct
+  access to the backend. Bearer authentication remains optional. Without it,
+  anyone who can reach the listener can read permitted data and create drafts
+  if enabled, including remote clients on exposed interfaces.
+  Validate Host against allowed authorities and reject untrusted Origin values
+  even with a valid token. When enabled, load the bearer token from its credential
+  file and reject missing or invalid tokens on every request using constant-time
+  comparison. Allow local non-browser probes without Origin only under the same
+  rules. Missing Origin never waives authentication.
+- **Unix stream** — use newline-delimited stdio framing without HTTP. Bind only
+  in a restricted parent directory. Enforce the configured socket permissions
+  (default `0660`) from creation, with no permissive window. Verify ownership
   and staleness before removal. Preserve live listeners, replacements and
   unrelated files. Clean up only the instance's own socket.
 
-Isolate session state and responses across concurrent connections. Bound frames,
+Isolate session state and responses across concurrent connections. If using
+session IDs, generate an unpredictable ID per session, invalidate it on teardown
+and never accept it in place of authentication. Bound frames,
 sessions, in-flight work and waits. Release resources on disconnect and shutdown.
 Local health checks initialize and ping without redirects or upstream access.
 Use the owner's pipes for stdio. Separate upstream verification authenticates
@@ -87,6 +96,7 @@ and calendar past/future windows at the current time. Use IMAP internal receipt
 time, never the sender's Date header. Check each calendar occurrence individually.
 
 Opaque versioned IDs and stateless query-bound cursors confer no authority.
+Strictly validate size, version, type, fields and canonical encoding before use.
 Reject stale references and mismatched queries. Recheck current policy for
 discovery, counts, searches, direct reads, every page, reply and forward sources
 and derived results. Filter before aggregation. Keep denied resources and
@@ -126,8 +136,8 @@ to full commit SHAs, build locked dependencies and verify non-root images.
 
 A compromised host, trusted provider or build dependency can bypass these
 controls. Shared passwords widen the impact of disclosure. Protect HTTP traffic
-in deployment. Without authentication any reachable client can exercise enabled
-tools, including local processes. Origin checks cannot authenticate clients.
+in transit. Loopback still admits local processes. Host and Origin checks
+cannot authenticate clients.
 Clients can retain authorized data or act on malicious text after retrieval.
 Changing policy cannot recall prior results. Concurrent mailbox changes and
 lost acknowledgements prevent exactly-once creation across restarts. Limits
@@ -148,11 +158,15 @@ services for security weaknesses. `make e2e` and `make security` are planned.
 | Test owner | Required regression evidence |
 | --- | --- |
 | Configuration #3 | Directory precedence, escaping symlinks, invalid files, no secret leaks on startup or runtime failure |
-| MCP #4, policy #5 | Disabled calls absent and rejected, malformed arguments bounded, changed allowlists and advancing clocks deny stale IDs, pages and indirect counts |
+| MCP #4 | Disabled calls absent and rejected, malformed arguments bounded, noncanonical IDs and cursors rejected, tampering cannot bypass policy or query binding |
+| Policy #5 | Changed allowlists and advancing clocks deny stale IDs, pages and indirect counts |
 | Connections #6, discovery #11 | Bad certificates, hostname mismatch, downgrade and multi-hop redirects fail without credentials reaching an untrusted peer |
 | IMAP #7, #8 | Receipt boundaries, query changes, unread flags, malformed nested MIME, oversized parts and HTML with no external fetch |
 | Drafts #9, #10 | Denied reads with enabled creation, invalid identities and headers, stale sources, attachment opt-in, stored flags and one APPEND across lost confirmation |
-| CalDAV #11, #12, #13 | Malformed XML and iCalendar, DST, moved and cancelled instances, exact boundaries and refusal of incomplete availability |
-| Transports #14, deployment #15 | Framing, Origin and token matrix, socket collisions and modes, session limits, concurrent disconnects, isolated probes and relay permissions |
+| Draft destination #9 | No APPEND for missing or ambiguous targets, no denied folder metadata or IDs on success, rejection or uncertainty |
+| CalDAV #11, #12, #13 | Malformed XML and iCalendar, no external XML loads, per-occurrence policy across DST, moves, cancellations and exact boundaries, refusal of incomplete availability |
+| HTTP #14 | Loopback default, explicit wider bind, Host and Origin rejection with valid tokens, absent Origin with valid, missing and invalid tokens, auth disabled, constant-time comparison review |
+| Sessions #14 | Verify secure random ID generation if used, reject expired IDs, isolate concurrent clients and responses, enforce limits and clean up on disconnect |
+| stdio and sockets #14, deployment #15 | Framing, MCP-only stdout on failures, restricted parent, socket modes from creation, collisions, isolated probes and relay permissions |
 | Integration #17 | Same twelve tool contracts, failures and reconnects across all three transports |
 | CI #20, releases #16 | Dependency, secret and workflow scans, bounded parser fuzzing, visible required-tool failures, isolated publishing and artifact smoke tests |
