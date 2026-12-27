@@ -13,6 +13,10 @@ Use English for code, documentation and GitHub issues unless asked otherwise.
 
 ## Command approval
 
+- Prefer the GitHub connector for supported operations. Use `gh` when
+  the connector is unavailable or lacks the required capability,
+  such as watching workflow runs or creating repository labels.
+- Use Git for local repository operations and pushes.
 - Prefer commands matching existing `.codex/rules/*.rules` prefixes.
 - Run privileged commands individually. Avoid combining them with
   unrelated commands, shell substitutions or redirections.
