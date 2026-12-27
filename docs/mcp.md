@@ -55,3 +55,20 @@ and UID for messages and calendar and occurrence identity for events. Recheck
 access even for previously issued IDs. Return `resource_unavailable` for stale
 or denied references. Protocol keys and handlers are pending. Run
 `cargo test --locked --test ids` to check the envelope.
+
+## Response limits
+
+Paged reads default to 25 results. `PageSize::new` accepts 1–100 and returns
+`invalid_arguments` outside that range. Each response has a 256 KiB (262,144
+byte) budget. Reserve framing up front, including the envelope, delimiters,
+metadata, maximum continuation and transport framing. Charge separators between
+items and measure each full encoded item after escaping. Use bounded sizing
+and verify the final encoded size before transmission.
+
+Pass `PageSize::fit` a bounded, ordered slice of authorized candidates including
+one extra result when available. It returns the longest whole prefix and marks
+it truncated only when a candidate remains. Resume at the first omitted item.
+For operations requiring complete coverage, reject truncation. An oversized
+envelope or first item, or arithmetic overflow, returns `limit_exceeded` with
+`DoNotRetry`. Run `cargo test --locked --test limits` for examples. Serialization,
+cursor handling and runtime enforcement are pending.
