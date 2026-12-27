@@ -1,12 +1,13 @@
-use std::process::Command;
+#![cfg(unix)]
+
+#[path = "common/environment.rs"]
+pub mod environment;
+#[path = "common/process.rs"]
+mod process;
 
 #[test]
 fn reports_version_without_configuration() {
-    let output = Command::new(env!("CARGO_BIN_EXE_mailcal-mcp"))
-        .env_clear()
-        .arg("--version")
-        .output()
-        .unwrap();
+    let output = process::binary(&["--version"]).unwrap();
     assert!(output.status.success());
     assert_eq!(
         output.stdout,
@@ -17,11 +18,7 @@ fn reports_version_without_configuration() {
 
 #[test]
 fn unexpected_arguments_leave_stdout_clear() {
-    let output = Command::new(env!("CARGO_BIN_EXE_mailcal-mcp"))
-        .env_clear()
-        .args(["--version", "unexpected"])
-        .output()
-        .unwrap();
+    let output = process::binary(&["--version", "unexpected"]).unwrap();
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     assert_eq!(output.stderr, b"Usage: mailcal-mcp --version\n");
