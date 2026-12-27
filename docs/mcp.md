@@ -35,3 +35,23 @@ preliminary reads. Once APPEND may have started, any loss of confirmation
 (including a timeout or malformed reply) means `draft_status_unknown`.
 Use `draft_rejected` only for a definitive rejection. Confirmed success
 without a UID is still success. Transport encoding and dispatch are pending.
+
+## Resource IDs
+
+Clients should return IDs unchanged. The v1 envelope is `v1.<kind>.<key>`,
+for example `v1.folder.00af`. Kinds are `folder`, `message`, `identity`,
+`calendar` and `event`. Each of the 1–1024 key bytes uses exactly two
+lowercase hex digits. The longest ID is 2060 ASCII bytes. Unsupported versions,
+wrong kinds and malformed IDs return `invalid_arguments` with `DoNotRetry`.
+
+Hex provides no confidentiality or integrity. Never embed secrets, sensitive
+or restricted data, or log IDs or decoded keys. Call `ResourceKind::decode`
+on the kind expected by the tool. Anyone can construct a valid ID.
+Parsing grants no access.
+
+Before use, handlers must validate the untrusted key's protocol fields, account
+and resource binding, freshness and current policy. Check mailbox, UIDVALIDITY
+and UID for messages and calendar and occurrence identity for events. Recheck
+access even for previously issued IDs. Return `resource_unavailable` for stale
+or denied references. Protocol keys and handlers are pending. Run
+`cargo test --locked --test ids` to check the envelope.
