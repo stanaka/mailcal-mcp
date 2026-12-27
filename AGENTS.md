@@ -99,16 +99,16 @@ Use English for code, documentation and GitHub issues unless asked otherwise.
   draft headers and ambiguous writes, calendar boundaries and incomplete coverage,
   disabled tools, session isolation and disconnects.
 
-Run focused tests first. The following Make targets are planned. Check the Makefile
-and CI before using them and update this table as targets land.
+Run focused tests first. Keep this table in sync with the Makefile and CI.
+Use planned targets only after they land.
 
-| Planned target | When to use once available |
-| --- | --- |
-| `make test` | Unit and local integration tests (#2, #19) |
-| `make check` | Behavioral changes, including formatting, Clippy, tests and locked release build (#2) |
-| `make e2e` | Protocol or executable changes, using the real binary and local servers (#19) |
-| `make security` | Security-sensitive changes, using local regression checks (#19, #20) |
-| `make live` | Explicit opt-in with an authorized test account only, separate from defaults and PR CI (#19) |
+| Target | Status | When to use |
+| --- | --- | --- |
+| `make test` | Available | Run Rust tests, binary smoke tests and synthetic PR policy tests (#2) |
+| `make check` | Available | Run the full PR CI check for behavioral changes, including formatting, Clippy, `make test` and a locked release build (#2) |
+| `make e2e` | Planned | Protocol or executable changes, using the real binary and local servers (#19) |
+| `make security` | Planned | Security-sensitive changes, using local regression checks (#19, #20) |
+| `make live` | Planned | Explicit opt-in with an authorized test account only, separate from defaults and PR CI (#19) |
 
 - Use GitHub Actions for container builds and runtime verification (#15, #16).
   Monitor relevant checks, diagnose failures, fix and rerun on the updated commit.
