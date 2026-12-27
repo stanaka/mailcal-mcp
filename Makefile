@@ -2,6 +2,7 @@
 
 test:
 	cargo test --all-features --locked
+	node --test tests/policy.test.cjs
 
 check:
 	cargo fmt --all -- --check

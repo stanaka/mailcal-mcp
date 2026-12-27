@@ -1,0 +1,57 @@
+name: Pull request policy
+on: workflow_call
+
+jobs:
+  policy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          script: |
+            const repo = context.repo
+            const number = context.payload.pull_request.number
+            const params = { ...repo, pull_number: number }
+            const { pulls, issues } = github.rest
+            const { data: pr } = await pulls.get(params)
+            const files = await github.paginate(pulls.listFiles, { ...params, per_page: 100 })
+            if (files.length !== pr.changed_files) {
+              throw new Error("Incomplete PR diff. Check API limits or retry after updates.")
+            }
+
+            const excluded = /(^|\/)(Cargo\.lock|package-lock\.json|yarn\.lock|pnpm-lock\.yaml|[^/]*\.generated\.[^/]+)$|(^|\/)(generated|vendor|fixtures\/large)\//
+            let lines = 0
+            for (const file of files) {
+              if (!excluded.test(file.filename)) lines += file.additions + file.deletions
+            }
+            const sizes = ["size/XS", "size/S", "size/M", "size/L", "size/XL"]
+            const size = sizes[[50, 200, 400, 800, Infinity].findIndex(max => lines <= max)]
+            core.info(lines + " counted lines (" + size + ")")
+            if (lines > 400) core.warning("Explain the size of this PR in the description.")
+
+            if (context.eventName === "pull_request_target") {
+              const issue = { ...repo, issue_number: number }
+              const labels = await github.paginate(issues.listLabelsOnIssue, { ...issue, per_page: 100 })
+              if (!labels.some(label => label.name === size)) {
+                const { data } = await issues.addLabels({ ...issue, labels: [size] })
+                if (!data.some(label => label.name === size)) throw new Error("Missing repository label " + size)
+              }
+              for (const { name } of labels) {
+                if (sizes.includes(name) && name !== size) await issues.removeLabel({ ...issue, name })
+              }
+              return
+            }
+
+            if (!/^[a-z][a-z0-9-]*(\([^\s()]+\))?!?: \S/.test(pr.title)) {
+              core.setFailed("Use a Conventional Commit title such as feat(mail): list folders")
+            }
+            if (lines > 800) {
+              const body = (pr.body ?? "").replace(/<!--[\s\S]*?-->/g, "")
+              let inside = false
+              let justified = false
+              for (const line of body.split(/\r?\n/)) {
+                if (/^#{1,6}(?:\s|$)/.test(line)) inside = line.trimEnd() === "## Size justification"
+                else if (inside && line.trim()) justified = true
+              }
+              if (!justified) core.setFailed("Add a nonempty ## Size justification section.")
+            }
