@@ -1,12 +1,16 @@
 mod credential_name;
+mod loader;
 
 pub use credential_name::CredentialName;
+pub use loader::{load_credential, Credential};
 use std::{fmt, path::Path};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum CredentialError {
     InvalidName,
     InvalidDirectory,
+    Unavailable,
+    InvalidContents,
 }
 
 impl fmt::Display for CredentialError {
@@ -14,6 +18,8 @@ impl fmt::Display for CredentialError {
         f.write_str(match self {
             Self::InvalidName => "invalid credential name",
             Self::InvalidDirectory => "invalid credential directory",
+            Self::Unavailable => "credential file unavailable",
+            Self::InvalidContents => "invalid credential contents",
         })
     }
 }
