@@ -16,3 +16,22 @@ Only exact names match. Disabled and unknown names both return `None`.
 Handlers must still enforce current resource and sender policy, including access
 to reply and forward sources. Draft creation permission is independent of reading
 the Drafts folder. Never retry an ambiguous draft write.
+
+## Tool errors
+
+`ToolError` supplies a fixed code (up to 32 bytes), message (up to 96 bytes)
+and typed retry guidance. Display adds two separator bytes. Keep raw causes,
+arguments and resource details out of both diagnostics and error responses.
+Use `ToolUnavailable` for unknown and disabled tools alike, and
+`ResourceUnavailable` for missing and inaccessible resources alike.
+
+- `DoNotRetry` means do not repeat the unchanged request.
+- `RetryLater` applies only to read timeouts.
+- `CheckDraftsFirst` means never retry automatically. Ask the user to check
+  Drafts in their mail client before resubmitting.
+
+Pass the actual operation's access to `in_flight_io`. Use read semantics for
+preliminary reads. Once APPEND may have started, any loss of confirmation
+(including a timeout or malformed reply) means `draft_status_unknown`.
+Use `draft_rejected` only for a definitive rejection. Confirmed success
+without a UID is still success. Transport encoding and dispatch are pending.
