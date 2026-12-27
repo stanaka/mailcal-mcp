@@ -52,3 +52,30 @@ fn parallel_checks_do_not_share_permissions() {
         }
     });
 }
+
+#[test]
+fn markers_are_nonempty_and_never_contain_another_marker() {
+    for (i, &(_, marker)) in ALL.iter().enumerate() {
+        assert!(!marker.is_empty());
+        for (j, &(_, other)) in ALL.iter().enumerate() {
+            assert!(i == j || !marker.contains(other));
+        }
+    }
+}
+
+#[test]
+fn invalid_allowances_fail_even_without_output() {
+    for invalid in [
+        BEARER_TOKEN,
+        AUTHORIZATION,
+        ACCOUNT,
+        PROTOCOL_ERROR,
+        "",
+        "unknown",
+    ] {
+        assert!(matches!(
+            check_result(b"", &[SUBJECT, invalid]),
+            Err("invalid allowance")
+        ));
+    }
+}

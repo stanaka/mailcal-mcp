@@ -37,9 +37,14 @@ dump captures on failure.
 Use `Authorization: Bearer {AUTHORIZATION}` to test header forwarding or
 logging, including leaks of the value alone. Use `BEARER_TOKEN` separately
 for token scenarios. Neither marker, account names nor raw protocol errors
-can be allowed in a successful result.
+can be allowed in a successful result. Only `ADDRESS`, `SUBJECT`, `BODY`
+and `CALENDAR` are valid allowances. Any other entry returns
+`invalid allowance` even for an empty capture.
 
 The scanner matches exact contiguous bytes. Reassemble chunks before checking
 and test decoded fields separately for transformed content. To extend coverage,
 add a distinct nonempty constant and category to `tests/fixtures/markers.rs`
-and exercise it in a scenario. New markers are forbidden by default.
+and exercise it in a scenario. No marker may contain another marker.
+The scanner rejects empty markers with `empty marker` before scanning
+for them. Errors never include marker values. New markers are forbidden
+by default.
