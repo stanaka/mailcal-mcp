@@ -1,0 +1,46 @@
+# mailcal-mcp
+
+A stateless Rust binary for a planned IMAP and CalDAV MCP server, licensed under MIT.
+The bootstrap supports `--version` only. It needs no accounts, database or services.
+
+## Local checks
+
+Install stable Rust with Cargo, rustfmt and Clippy, GNU Make and Node.js 22+
+(for the dependency-free workflow tests). With rustup, use
+`rustup component add rustfmt clippy`.
+
+- `make test` runs locked Rust tests, including real binary smoke tests, and synthetic PR events.
+- `make check` checks formatting, runs Clippy with warnings denied, calls
+  `make test` and builds the locked release binary. PR CI runs this same target.
+- For just the binary run `cargo build --release --locked`, then
+  `./target/release/mailcal-mcp --version`.
+
+## Pull requests
+
+Use a Conventional Commit title such as `feat(mail): list folders` and reference the issue.
+Count additions plus deletions across the entire PR, including hand-written tests.
+Commit size is advisory (prefer 50–150 lines, soft limit 250).
+Exclude files named `Cargo.lock`, `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`
+or `*.generated.<extension>`, and trees under `generated/`, `vendor/` or
+`fixtures/large/` at any depth. Incomplete file listings fail the check.
+
+| Repository label | Counted lines |
+| --- | --- |
+| size/XS | 0–50 |
+| size/S | 51–200 |
+| size/M | 201–400 |
+| size/L | 401–800 |
+| size/XL | 801+ |
+
+Explain changes over 400 lines. Above 800, include a nonempty
+`## Size justification` section in the description. Editing the description reruns
+checks without another commit. Size exceptions need no human approval.
+
+Require successful `check` and `metadata / policy` jobs, applicable security
+checks and independent review of sensitive changes before squash merging.
+See #18 for review guidance, #19 for planned integration tests and #20 for security checks.
+
+The read-only PR jobs run separately from the base-branch labeler. The latter
+needs the five labels above to exist and uses only the pull request API permission
+to read metadata and update labels. It runs on open, reopen, new commits and edits
+once the workflow is on the base branch. Never check out PR code in that job.

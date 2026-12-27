@@ -1,0 +1,14 @@
+name: Label pull request
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, edited]
+
+# Load the reusable workflow from the same trusted base revision.
+permissions:
+  pull-requests: write
+
+concurrency: size-label-${{ github.event.pull_request.number }}
+
+jobs:
+  label:
+    uses: ./.github/workflows/size.yml
