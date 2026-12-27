@@ -57,8 +57,10 @@ a new destination. Never forward the MCP bearer token upstream.
   Validate Host against allowed authorities and reject untrusted Origin values
   even with a valid token. When enabled, load the bearer token from its credential
   file and reject missing or invalid tokens on every request using constant-time
-  comparison. Allow local non-browser probes without Origin only under the same
-  rules. Missing Origin never waives authentication.
+  comparison. Accept requests without Origin (including local non-browser
+  probes) on loopback and explicitly configured wider listeners only if
+  Host validation, configured authentication and the same network safeguards
+  all hold. An absent Origin proves neither locality nor client identity.
 - **Unix stream** — use newline-delimited stdio framing without HTTP. Bind only
   in a restricted parent directory. Enforce the configured socket permissions
   (default `0660`) from creation, with no permissive window. Verify ownership
@@ -145,28 +147,141 @@ bound individual work but cannot guarantee availability under sustained load.
 
 ## Verification
 
-Run `make test` or the full `make check`. [Binary smoke tests](../tests/smoke.rs)
-cover version output and invalid arguments. [PR policy tests](../tests/policy.test.cjs)
-exercise synthetic fork events, workflow permission separation and size rules.
-Neither suite exercises a running MCP server.
+### Reproduce current checks
 
-All rows below are **planned**. Feature owners add regression cases as features
-land. Use #19 local fixtures only, with #25 synthetic leak markers and controlled
-clocks, #26 scripted TLS peers and #27 real-binary clients. Never probe live
-services for security weaknesses. `make e2e` and `make security` are planned.
+From the checkout root with the project Rust and Node.js toolchains, run
+the relevant focused check first. These checks need no account or live server.
+
+| Command | Current coverage |
+| --- | --- |
+| `cargo test --locked config::` | [Credential names and directory selection](configuration.md) without file access |
+| `cargo test --locked --test registry` | [Listing and lookup](../tests/registry.rs) across all capability combinations, including disabled names |
+| `cargo test --locked --test redaction` | [Synthetic marker checks](testing/redaction.md) for diagnostics and successful results, including a deliberate leak |
+| `cargo test --locked --test smoke` | [Binary](../tests/smoke.rs) version output and invalid arguments |
+| `node --test tests/policy.test.cjs` | [PR policy](../tests/policy.test.cjs) with synthetic fork events, workflow permission separation and size rules |
+
+Run `make test` for the full Rust and PR policy suites or `make check` to
+include formatting, Clippy and a locked release build. Record the revision,
+commands, results and skipped checks. Report provider checks separately.
+These tests do not exercise a running MCP server.
+
+### Planned regression coverage
+
+Feature owners add the following cases as features land. Use #19 local
+fixtures only, with #25 synthetic leak markers and controlled clocks, #26
+scripted TLS peers and #27 real-binary clients. Never probe live services
+for security weaknesses. `make e2e` and `make security` are planned.
 
 | Test owner | Required regression evidence |
 | --- | --- |
-| Configuration #3 | Directory precedence, escaping symlinks, invalid files, no secret leaks on startup or runtime failure |
+| Configuration #3 | Directory precedence at startup, escaping symlinks, invalid files, no secret leaks on startup or runtime failure |
 | MCP #4 | Disabled calls absent and rejected, malformed arguments bounded, noncanonical IDs and cursors rejected, tampering cannot bypass policy or query binding |
 | Policy #5 | Changed allowlists and advancing clocks deny stale IDs, pages and indirect counts |
 | Connections #6, discovery #11 | Bad certificates, hostname mismatch, downgrade and multi-hop redirects fail without credentials reaching an untrusted peer |
+| Upstream clients #6, #11 and HTTP #14 | Inspect requests at every IMAP and CalDAV peer, including trusted discovery and redirect targets, for absence of the MCP bearer token and incoming Authorization header |
+| Runtime #4, #8, #11, #14, #15 | On success and injected failures, scan stderr, logs and error responses separately for tokens, authorization headers, account and content markers and raw upstream errors. Allow permitted fields only in successful results |
 | IMAP #7, #8 | Receipt boundaries, query changes, unread flags, malformed nested MIME, oversized parts and HTML with no external fetch |
 | Drafts #9, #10 | Denied reads with enabled creation, invalid identities and headers, stale sources, attachment opt-in, stored flags and one APPEND across lost confirmation |
+| Reply-all #10 | Put multiple configured own addresses in source To and Cc. Inspect the stored draft for exclusion of every own address and retention of other recipients |
 | Draft destination #9 | No APPEND for missing or ambiguous targets, no denied folder metadata or IDs on success, rejection or uncertainty |
 | CalDAV #11, #12, #13 | Malformed XML and iCalendar, no external XML loads, per-occurrence policy across DST, moves, cancellations and exact boundaries, refusal of incomplete availability |
-| HTTP #14 | Loopback default, explicit wider bind, Host and Origin rejection with valid tokens, absent Origin with valid, missing and invalid tokens, auth disabled, constant-time comparison review |
+| HTTP #14 | Verify loopback default and explicit wider binding. Reject bad Host or Origin even with valid tokens. On both bindings omit Origin and vary Host (allowed or denied) and authentication (valid, missing or invalid token, or disabled). Review constant-time comparison |
 | Sessions #14 | Verify secure random ID generation if used, reject expired IDs, isolate concurrent clients and responses, enforce limits and clean up on disconnect |
 | stdio and sockets #14, deployment #15 | Framing, MCP-only stdout on failures, restricted parent, socket modes from creation, collisions, isolated probes and relay permissions |
 | Integration #17 | Same twelve tool contracts, failures and reconnects across all three transports |
 | CI #20, releases #16 | Dependency, secret and workflow scans, bounded parser fuzzing, visible required-tool failures, isolated publishing and artifact smoke tests |
+
+## Security review procedure
+
+### Prepare a change for review
+
+For each behavioral diff, trace untrusted input through policy checks to
+outputs and side effects. Check disclosure, injection, limits, concurrency,
+failure and retry behavior against the boundaries above. Run focused tests
+and inspect the full PR diff against its base, including tests and workflows.
+
+Follow [AGENTS.md](../AGENTS.md) for implementation PRs and security reviews.
+Request a fresh independent review for credentials, permissions, identifiers,
+TLS and discovery, parsers, writes, transports, filesystems, dependencies,
+CI, containers and releases. Keep reviewers outside privileged CI jobs.
+Review the base-branch labeler separately from PR tests and publishing.
+
+Use Antigravity CLI (`agy`) by default. The reviewer must have no authorship
+in the change. Supply the base and reviewed revision, relevant requirements,
+threat constraints, sanitized diff, surrounding code needed to judge it and
+test evidence. Manually check that all material is authorized for external
+review. Omit secrets, credential files, personal data, raw logs and unrelated
+checkout contents. Substitute synthetic fixtures.
+
+### Request a text-only review
+
+For unattended use from the checkout root, replace the executable below
+with the absolute helper path approved in the local project rule
+`.codex/rules/antigravity.rules`. Pass `review` and one literal quoted
+argument starting with context. Keep each request within 64 KiB, splitting
+by topic and identifying shared assumptions. Never pass file paths as
+inputs, shell substitutions or extra flags. This example is synthetic.
+
+```sh
+/absolute/path/to/mailcal-review review 'Draft creation, synthetic diff D1 against D0, #9.
+Review only this text. No tools, edits, posting or delegation.
+A lost confirmation can follow a successful APPEND. Never retry.
+In save_draft, append performs one write. The caller returns its result.
+- LostConfirmation => Err(DraftStatusUnknown),
++ LostConfirmation => append(draft),
+Tests passed for success and rejection. Lost confirmation is untested.
+Report findings and gaps only. Give severity, location, invariant,
+trigger, impact, minimal correction and regression coverage.'
+```
+
+The helper runs in an empty temporary directory with a fixed timeout,
+sandbox and plan mode. Keep permission checks enabled. These precautions
+cannot guarantee isolation or replace sanitization. If the rule or helper
+is missing, the binary pin fails or the request is rejected, never bypass
+the checks with raw unattended `agy`.
+
+If Antigravity authored the change, is unavailable or cannot receive enough
+context safely, use another authorized independent reviewer with suitable
+access. If none is available, perform a separate focused self-review, disclose
+the gap and leave required independent review outstanding. Failed attempts
+and self-review never count as independent verification.
+
+### Verify and record findings
+
+Treat reviewer output as untrusted. Check each claim against the reviewed
+code and reproduce it locally with synthetic data. Record the reviewer,
+revision, scope and gaps even when there are no findings. Use one entry
+per finding in the PR summary. For example, a hypothetical record for D1
+would read as follows.
+
+| Field | Example |
+| --- | --- |
+| Reviewer and revision | Independent reviewer A, D0 to D1 |
+| Scope and gaps | Draft write result handling only. Transport retries unexamined |
+| Severity and location | High, `save_draft` lost-confirmation branch |
+| Violated invariant | Never retry an ambiguous APPEND |
+| Trigger and impact | Peer stores the draft then disconnects before confirmation. A second APPEND can duplicate it |
+| Correction | Return `draft_status_unknown` without another write or retry advice |
+| Regression evidence | Success and rejection passed. Pending scripted disconnect test asserting one APPEND and unknown status |
+| Disposition | Confirmed, open pending fix, retest and fresh review |
+
+Resolve confirmed high and critical findings and every invariant violation
+before completion. Add regression coverage, rerun the reproducer and full
+checks, and record the fix revision and results. Request fresh review after
+material changes, including fixes. Explain rejected findings with evidence
+and document remaining risks and their rationale. Escalate unresolved trust
+decisions or missing authorization before proceeding with affected work.
+
+### Review the integrated release candidate
+
+Before publication, arrange a separate fresh independent review under #17
+once the #15 container and #16 release workflows are present. Assess the
+candidate against #1 and this model across IMAP, CalDAV, stdio, Streamable
+HTTP and Unix sockets. Trace credentials, policy, session isolation, writes
+and resource limits end to end, including packaging and publishing trust.
+Supply real-binary evidence for all twelve tools across all transports and
+results from `make check`, `make e2e` and `make security` once implemented.
+Record the candidate SHA, reviewer, scope, gaps and dispositions as above.
+Repeat the fix and review cycle on changed candidates. Missing independent
+review remains an outstanding release check even after individual PR reviews.
+Keep authorized provider compatibility checks separate from local evidence.
