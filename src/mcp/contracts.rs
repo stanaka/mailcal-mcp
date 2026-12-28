@@ -28,8 +28,21 @@ fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<Optio
     T::deserialize(d).map(Some)
 }
 
+const MAX_ADDRESS: usize = 320;
 const MAX_NAME: usize = 4096;
 const CURSOR_LEN: usize = 76;
+
+fn named_item(pattern: &str) -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "name"],
+        "properties": {
+            "id": {"type": "string", "pattern": pattern},
+            "name": {"type": "string", "maxLength": MAX_NAME}
+        }
+    })
+}
 
 fn cursor_schema() -> Value {
     json!({
@@ -68,6 +81,7 @@ impl Capabilities {
         self.lookup(name).ok_or(ToolError::ToolUnavailable)?;
         Ok(match name {
             "mail_list_folders" => Some(ResourceKind::Folder),
+            "mail_list_identities" => Some(ResourceKind::Identity),
             "calendar_list" => Some(ResourceKind::Calendar),
             _ => None,
         })
@@ -75,9 +89,24 @@ impl Capabilities {
 
     /// None denotes an enabled tool without a declared result contract.
     pub fn output_schema(self, name: &str) -> Result<Option<Value>, ToolError> {
-        let pattern = match self.list_kind(name)? {
-            Some(ResourceKind::Folder) => r"^v1\.folder\.(?:[0-9a-f]{2}){1,1024}$",
-            Some(ResourceKind::Calendar) => r"^v1\.calendar\.(?:[0-9a-f]{2}){1,1024}$",
+        let item = match self.list_kind(name)? {
+            Some(ResourceKind::Folder) => named_item(r"^v1\.folder\.(?:[0-9a-f]{2}){1,1024}$"),
+            Some(ResourceKind::Calendar) => named_item(r"^v1\.calendar\.(?:[0-9a-f]{2}){1,1024}$"),
+            Some(ResourceKind::Identity) => json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id", "address", "is_default"],
+                "properties": {
+                    "id": {"type": "string", "pattern": r"^v1\.identity\.(?:[0-9a-f]{2}){1,1024}$"},
+                    "address": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": MAX_ADDRESS,
+                        "pattern": r"^[^\u0000-\u001F\u007F]+$"
+                    },
+                    "is_default": {"type": "boolean"}
+                }
+            }),
             _ => return Ok(None),
         };
         let schema = json!({
@@ -88,15 +117,7 @@ impl Capabilities {
                 "items": {
                     "type": "array",
                     "maxItems": MAX_RESULTS,
-                    "items": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["id", "name"],
-                        "properties": {
-                            "id": {"type": "string", "pattern": pattern},
-                            "name": {"type": "string", "maxLength": MAX_NAME}
-                        }
-                    }
+                    "items": item
                 },
                 "truncated": {"type": "boolean"},
                 "next_cursor": cursor_schema()
@@ -154,6 +175,9 @@ impl Capabilities {
         let kind = self
             .list_kind(query.operation)?
             .ok_or(ToolError::ToolUnavailable)?;
+        if kind == ResourceKind::Identity {
+            return Err(ToolError::ToolUnavailable);
+        }
         if candidates.len() > size.candidate_limit() {
             return Err(LimitExceeded);
         }

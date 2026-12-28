@@ -202,7 +202,7 @@ fn output_schema_gates_current_lookup_and_omits_unsupported_tools() {
         Capabilities::default().output_schema("mail_create_draft"),
         Err(ToolUnavailable)
     );
-    assert_eq!(ALL.output_schema(IDENTITIES), Ok(None));
+    let identities = ALL.output_schema(IDENTITIES).unwrap().unwrap();
     for tool in ALL.list().filter(|t| !LISTS.contains(&t.name)) {
         assert_eq!(ALL.output_schema(tool.name), Ok(None));
     }
@@ -212,16 +212,50 @@ fn output_schema_gates_current_lookup_and_omits_unsupported_tools() {
     };
     assert!(read_only.output_schema(MAIL).unwrap().is_some());
     assert_eq!(read_only.output_schema(CAL), Err(ToolUnavailable));
-    assert_eq!(read_only.output_schema(IDENTITIES), Ok(None));
+    assert_eq!(
+        read_only.output_schema(IDENTITIES).unwrap().unwrap(),
+        identities
+    );
 }
 
 #[test]
 fn list_result_schemas_match_kind_and_input_cursor() {
-    for (name, kind) in [(MAIL, "folder"), (CAL, "calendar")] {
+    for (name, kind) in [
+        (MAIL, "folder"),
+        (CAL, "calendar"),
+        (IDENTITIES, "identity"),
+    ] {
         let schema = ALL.output_schema(name).unwrap().unwrap();
         let input = ALL.input_schema(name).unwrap().unwrap();
         let cursor = input["properties"]["cursor"].clone();
         let id_pattern = format!(r"^v1\.{kind}\.(?:[0-9a-f]{{2}}){{1,1024}}$");
+        let item = if kind == "identity" {
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id", "address", "is_default"],
+                "properties": {
+                    "id": {"type": "string", "pattern": id_pattern},
+                    "address": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 320,
+                        "pattern": r"^[^\u0000-\u001F\u007F]+$"
+                    },
+                    "is_default": {"type": "boolean"}
+                }
+            })
+        } else {
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id", "name"],
+                "properties": {
+                    "id": {"type": "string", "pattern": id_pattern},
+                    "name": {"type": "string", "maxLength": 4096}
+                }
+            })
+        };
         assert_eq!(
             schema,
             json!({
@@ -232,15 +266,7 @@ fn list_result_schemas_match_kind_and_input_cursor() {
                     "items": {
                         "type": "array",
                         "maxItems": 100,
-                        "items": {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "required": ["id", "name"],
-                            "properties": {
-                                "id": {"type": "string", "pattern": id_pattern},
-                                "name": {"type": "string", "maxLength": 4096}
-                            }
-                        }
+                        "items": item
                     },
                     "truncated": {"type": "boolean"},
                     "next_cursor": cursor
