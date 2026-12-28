@@ -5,53 +5,156 @@ const { readFileSync } = require("node:fs")
 // Run the exact inline github-script without a checkout in the privileged job.
 const workflow = name => readFileSync('.github/workflows/' + name + '.yml', 'utf8')
 const AsyncFunction = (async () => {}).constructor
-const run = new AsyncFunction("github", "context", "core", workflow("size").split("script: |\n")[1])
+// Match the reviewed YAML literally. Keep the script as a single block scalar
+// so an extra job or action cannot hide below the script delimiter.
+const reviewed = {
+  ci: `name: CI
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, edited]
+
+permissions: {}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: make check
+
+  metadata:
+    permissions:
+      pull-requests: read
+    uses: ./.github/workflows/size.yml`,
+  labels: `name: Label pull request
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, edited]
+
+# Load the reusable workflow from the same trusted base revision.
+permissions:
+  pull-requests: write
+
+concurrency: size-label-\${{ github.event.pull_request.number }}
+
+jobs:
+  label:
+    uses: ./.github/workflows/size.yml`,
+  size: `name: Pull request policy
+on: workflow_call
+
+jobs:
+  policy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          script: |`,
+}
+
+function checkWorkflow(name, source) {
+  const yaml = source.replace(/\r\n/g, "\n").trimEnd()
+  if (name !== "size") return assert.equal(yaml, reviewed[name], name + " workflow changed")
+  const [header, script, ...extra] = yaml.split("script: |\n")
+  assert.equal(header + "script: |", reviewed.size)
+  assert.equal(extra.length, 0)
+  assert.ok(script)
+  assert.doesNotMatch(script, /^(?! {12}|$)|\$\{\{/m)
+  return script
+}
+
+const run = new AsyncFunction("github", "context", "core", checkWorkflow("size", workflow("size")))
 const file = (additions, deletions = 0, filename = "tests/test.rs") => ({ filename, additions, deletions })
 
 async function event({ lines = 801, files = [file(lines)], target = false, action = "opened",
                        title = "feat(core)!: add checks", body, changed_files = files.length,
                        labels = ["bug", "size/XS", "size/L"] } = {}) {
-  const failures = [], warnings = [], writes = []
-  const pr = { number: 7, title, body, changed_files, head: { sha: "abc", repo: { fork: true } } }
+  const failures = [], warnings = [], writes = [], info = []
+  const pr = { number: 7, title, body, changed_files, head: { sha: "abc", repo: { fork: true, full_name: "outsider/fork" } } }
   const context = { repo: { owner: "example", repo: "base" }, payload: { action, pull_request: pr },
                     eventName: target ? "pull_request_target" : "pull_request" }
-  const pulls = { get: () => ({ data: pr }), listFiles: Symbol() }
+  const pull = { ...context.repo, pull_number: 7 }
+  const issue = { ...context.repo, issue_number: 7 }
+  const pulls = {
+    get(params) {
+      assert.deepEqual(params, pull)
+      return { data: pr }
+    },
+    listFiles: Symbol(),
+  }
   const issues = {
     listLabelsOnIssue: Symbol(),
     addLabels(params) {
-      writes.push(...params.labels)
+      assert.deepEqual(params, { ...issue, labels: params.labels })
+      writes.push(params)
       labels.push(...params.labels)
       return { data: labels.map(name => ({ name })) }
     },
-    removeLabel({ name }) {
-      writes.push(name)
+    removeLabel(params) {
+      const { name } = params
+      assert.deepEqual(params, { ...issue, name })
+      writes.push(params)
       labels.splice(labels.indexOf(name), 1)
     },
   }
   const github = {
     rest: { pulls, issues },
     paginate(method, params) {
-      assert.equal(params.per_page, 100)
+      assert.deepEqual(params, { ...(method === pulls.listFiles ? pull : issue), per_page: 100 })
       if (method === pulls.listFiles) return files
       assert.equal(method, issues.listLabelsOnIssue)
       return labels.map(name => ({ name }))
     },
   }
-  await run(github, context, { info() {}, setFailed: x => failures.push(x), warning: x => warnings.push(x) })
+  await run(github, context, { info: x => info.push(x), setFailed: x => failures.push(x), warning: x => warnings.push(x) })
   if (!target) assert.deepEqual(writes, [])
-  return { failures, warnings, labels, writes }
+  return { failures, warnings, labels, writes, info }
 }
 
-test("fork events and edits use separate permissions", () => {
-  for (const name of ["ci", "labels"]) {
-    assert.match(workflow(name), /types: \[opened, reopened, synchronize, edited\]/)
-    assert.match(workflow(name), /uses: \.\/\.github\/workflows\/size.yml/)
+test("PR checks and the base labeler use only reviewed triggers, permissions and steps", () => {
+  for (const name of Object.keys(reviewed)) checkWorkflow(name, workflow(name))
+})
+
+test("reject unsafe workflow variants without executing them", () => {
+  for (const [name, before, after] of [
+    ["ci", "pull_request:", "pull_request_target:"],
+    ["ci", "contents: read", "packages: write"],
+    ["ci", "persist-credentials: false", "persist-credentials: true"],
+    ["ci", "permissions: {}", "env: { TOKEN: ${{ secrets.PUBLISH }} }"],
+    ["labels", "pull-requests: write", "pull-requests: write\n  contents: write"],
+    ["labels", "label:", "label:\n    secrets: inherit"],
+    ["size", "const repo = context.repo", "const repo = '${{ github.event.pull_request.title }}'"],
+    ["size", /$/, "\n      - uses: actions/checkout@v6"],
+  ]) {
+    const variant = workflow(name).replace(before, after)
+    assert.notEqual(variant, workflow(name))
+    assert.throws(() => checkWorkflow(name, variant), assert.AssertionError)
   }
-  assert.match(workflow("ci"), /pull_request:/)
-  assert.doesNotMatch(workflow("ci"), /write/)
-  assert.match(workflow("labels"), /pull_request_target:/)
-  assert.match(workflow("labels"), /pull-requests: write/)
-  assert.doesNotMatch(workflow("labels") + workflow("size"), /checkout|run:|\$\{\{(?! github.event.pull_request.number \}\})/)
+})
+
+test("fork metadata stays out of diagnostics and only the base PR gets size writes", async () => {
+  const marker = 'canary ${{ secrets.PUBLISH }} $(echo inert) " `example`\n::warning::canary'
+  const input = {
+    action: "edited", title: "fix: " + marker, body: "## Size justification\n" + marker,
+    files: [file(801, 0, marker)], labels: [marker, "size/S"],
+  }
+  for (const target of [false, true]) {
+    const result = await event({ ...input, target })
+    const issue = { owner: "example", repo: "base", issue_number: 7 }
+    assert.deepEqual(result.writes, target ? [
+      { ...issue, labels: ["size/XL"] }, { ...issue, name: "size/S" },
+    ] : [])
+    assert.deepEqual(result.labels, [marker, target ? "size/XL" : "size/S"])
+    assert.deepEqual(result.failures, [])
+    assert.deepEqual(result.info, ["801 counted lines (size/XL)"])
+    assert.deepEqual(result.warnings, ["Explain the size of this PR in the description."])
+  }
 })
 
 test("full diff boundaries, warnings and stale label removal", async () => {
