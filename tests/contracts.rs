@@ -92,6 +92,26 @@ fn reject(name: &str, s: &str) {
 }
 
 #[test]
+fn decoding_checks_original_bytes_and_unescaped_field_names() {
+    let cursor = format!("v1.00000001.{}", "a".repeat(64));
+    for name in [MAIL, CAL] {
+        let single = format!(r#"{{"\u0063ursor":"{cursor}"}}"#);
+        let args = ALL.decode_list(name, single.as_bytes()).unwrap().unwrap();
+        assert_eq!(args.cursor.as_deref(), Some(cursor.as_str()));
+        let duplicate = format!(r#"{{"cursor":"{cursor}","\u0063ursor":"{cursor}"}}"#);
+        reject(name, &duplicate);
+        reject(name, r#"{"page_size":1,"\u0070age_size":2}"#);
+        reject(name, r#"{"page_size":1.0}"#);
+        reject(name, r#"{"page_size":1e0}"#);
+        let invalid = b"{\"cursor\":\"\xff\"}";
+        assert!(matches!(
+            ALL.decode_list(name, invalid),
+            Err(InvalidArguments)
+        ));
+    }
+}
+
+#[test]
 fn malformed_arguments_are_rejected_without_echoing_input() {
     for raw in [
         "",
