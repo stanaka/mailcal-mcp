@@ -95,3 +95,42 @@ fn instruction_like_content_is_inert_and_oversized_first_item_is_redacted() {
         redaction::check_diagnostics(format!("{error:?} {error}").as_bytes()).unwrap();
     }
 }
+
+#[test]
+fn resumes_across_mixed_byte_and_count_truncation() {
+    use mcp::cursor::{Cursors, Query};
+
+    const ENCODED: [usize; 4] = [MAX_RESPONSE_BYTES - 2, 4, 5, 6];
+    let keys = Cursors::new().unwrap();
+    let query = Query {
+        operation: "mail_search",
+        account: "synthetic",
+        resource: "inbox",
+        filters: "{}",
+        ordering: "uid",
+    };
+    let size = PageSize::new(Some(2)).unwrap();
+    let expected_lengths = [1, 2, 1];
+    let expected_budgets = [MAX_RESPONSE_BYTES, 12, 8];
+    let expected_truncated = [true, true, false];
+    let mut token: Option<String> = None;
+    let mut reconstructed = Vec::new();
+
+    for (page_index, &expected_len) in expected_lengths.iter().enumerate() {
+        let offset = keys.position(query, token.as_deref(), |_| Ok(())).unwrap() as usize;
+        assert_eq!(offset, reconstructed.len());
+        let end = (offset + size.candidate_limit()).min(ENCODED.len());
+        let page = size.fit(&ENCODED[offset..end], ARRAY, |&n| n).unwrap();
+        assert_eq!(page.items.len(), expected_len);
+        assert_eq!(page.budgeted_bytes, expected_budgets[page_index]);
+        assert_eq!(page.truncated, expected_truncated[page_index]);
+        reconstructed.extend_from_slice(page.items);
+        token = page.truncated.then(|| {
+            keys.issue(query, (offset + page.items.len()) as u32)
+                .unwrap()
+        });
+    }
+
+    assert_eq!(reconstructed.as_slice(), &ENCODED[..]);
+    assert!(token.is_none());
+}
