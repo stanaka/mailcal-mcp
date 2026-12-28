@@ -95,7 +95,9 @@ Use unambiguous encodings within fields and preserve significant distinctions.
 Call `position` with current authorization on every request, including page one
 (`None`, offset zero). Recheck enabled tools, resource freshness and policy.
 Apply current access and time limits before counting, skipping or returning
-items. Issue the next offset (1–1,000,000) using checked addition of the
-returned count only when more remain. Enforce tighter work limits separately.
+items. Pass the verified position to `Page::next_offset`. Issue a cursor
+only for `Some(next)`. The final page returns `None`. A truncated page
+advances by the returned count and fails with `limit_exceeded` if it cannot
+advance or would exceed 1,000,000. Enforce tighter work limits separately.
 Changes to data or policy may skip or repeat items across pages. Handlers
 are pending. Run `cargo test --locked --test cursors` for examples.
