@@ -1,5 +1,6 @@
 mod credential_name;
 mod loader;
+pub mod services;
 
 pub use credential_name::CredentialName;
 pub use loader::{load_credential, Credential};

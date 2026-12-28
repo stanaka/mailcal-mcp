@@ -1,8 +1,36 @@
-# Credential references
+# Service configuration
 
-The binary still supports only `--version`. The configuration module validates
-names, selects a directory from supplied inputs and can load individual files.
-Startup and environment parsing are still pending.
+The binary still supports only `--version`. `config::services::parse` accepts
+up to 64 KiB of UTF-8 TOML in memory. It performs no file or network access.
+Startup, environment overrides and endpoint selection are pending.
+
+```toml
+draft_creation = false
+http_bearer_credential = "http-token"
+
+[mail]
+username = "reader@example.invalid"
+credential = "mail-password"
+
+[calendar]
+username = "reader@example.invalid"
+credential = "calendar-password"
+```
+
+Include one or both service tables. Each enables one account and requires
+both strings. Usernames must be nonblank, free of control characters and at
+most 1024 UTF-8 bytes. Use the same credential filename in both tables to
+share an upstream password. Unknown keys and inline secret fields fail validation.
+
+Place optional settings before the first table. Only `draft_creation = true`
+enables draft creation and requires mail. It grants no read access to Drafts.
+Omit `http_bearer_credential` to leave HTTP bearer authentication disabled.
+
+The `toml` crate handles syntax, duplicate keys and nesting limits. Only
+`std`, `parse` and `serde` are enabled to decode a table for separate schema
+validation. Run `cargo test --locked --test config_toml` for parser checks.
+
+## Credential references
 
 Use a filename such as `mail-password` or `http_token.key` for each credential.
 Names contain 1–255 ASCII letters, digits, dots, underscores or hyphens.
