@@ -26,7 +26,7 @@ and unknown tools return `ToolUnavailable`. The list contract covers
 listing requires only mail access, even when draft creation is disabled.
 Other enabled tools return `Ok(None)`.
 Never dispatch on that outcome. See the result schemas below. Runtime
-handlers and result construction are pending.
+handlers are pending.
 
 Pass the original JSON object bytes (at most 1024, including whitespace).
 Bound transport frames separately. Use `{}` for defaults or, for example,
@@ -59,7 +59,14 @@ paths, addresses or selectors. IDs grant no access. Handlers
 must enforce current authorization and resource policy for every item and
 must account for the complete response framing, escaping and size budget
 before emitting a structured result. These schemas do not authorize reads or
-perform framing. No runtime handlers or result construction are implemented.
+perform framing. Runtime handlers are pending.
+
+Use `Capabilities::list_result` with the same query and verified offset,
+an authorized slice of at most `candidate_limit()` items and the byte cost of
+the outer envelope. It budgets compact JSON with space for a continuation,
+validates ID kinds and counts Unicode scalar values in names. A truncated
+page includes a cursor for the first omitted item. A final page omits it.
+Verify the complete encoded size again after transport wrapping.
 
 ## Tool errors
 
@@ -114,8 +121,8 @@ one extra result when available. It returns the longest whole prefix and marks
 it truncated only when a candidate remains. Resume at the first omitted item.
 For operations requiring complete coverage, reject truncation. An oversized
 envelope or first item, or arithmetic overflow, returns `limit_exceeded` with
-`DoNotRetry`. Run `cargo test --locked --test limits` for examples. Serialization
-and runtime enforcement are pending.
+`DoNotRetry`. Run `cargo test --locked --test limits` for examples. Transport
+serialization and runtime enforcement are pending.
 
 ## Pagination cursors
 

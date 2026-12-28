@@ -1,9 +1,11 @@
 use super::{
+    cursor::{Cursors, Query},
     error::ToolError::{self, InvalidArguments},
-    limits::{PageSize, MAX_RESULTS},
+    ids::ResourceKind,
+    limits::{Framing, PageSize, MAX_RESULTS},
     registry::Capabilities,
 };
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 
 pub struct ListArguments {
@@ -26,6 +28,7 @@ fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<Optio
     T::deserialize(d).map(Some)
 }
 
+const MAX_NAME: usize = 4096;
 const CURSOR_LEN: usize = 76;
 
 fn cursor_schema() -> Value {
@@ -61,14 +64,20 @@ impl Capabilities {
         }))
     }
 
+    fn list_kind(self, name: &str) -> Result<Option<ResourceKind>, ToolError> {
+        self.lookup(name).ok_or(ToolError::ToolUnavailable)?;
+        Ok(match name {
+            "mail_list_folders" => Some(ResourceKind::Folder),
+            "calendar_list" => Some(ResourceKind::Calendar),
+            _ => None,
+        })
+    }
+
     /// None denotes an enabled tool without a declared result contract.
     pub fn output_schema(self, name: &str) -> Result<Option<Value>, ToolError> {
-        if !self.has_list_contract(name)? {
-            return Ok(None);
-        }
-        let pattern = match name {
-            "mail_list_folders" => r"^v1\.folder\.(?:[0-9a-f]{2}){1,1024}$",
-            "calendar_list" => r"^v1\.calendar\.(?:[0-9a-f]{2}){1,1024}$",
+        let pattern = match self.list_kind(name)? {
+            Some(ResourceKind::Folder) => r"^v1\.folder\.(?:[0-9a-f]{2}){1,1024}$",
+            Some(ResourceKind::Calendar) => r"^v1\.calendar\.(?:[0-9a-f]{2}){1,1024}$",
             _ => return Ok(None),
         };
         let schema = json!({
@@ -85,7 +94,7 @@ impl Capabilities {
                         "required": ["id", "name"],
                         "properties": {
                             "id": {"type": "string", "pattern": pattern},
-                            "name": {"type": "string", "maxLength": 4096}
+                            "name": {"type": "string", "maxLength": MAX_NAME}
                         }
                     }
                 },
@@ -112,5 +121,77 @@ impl Capabilities {
             page_size: PageSize::new(input.page_size)?,
             cursor: input.cursor,
         }))
+    }
+}
+
+#[derive(Serialize)]
+pub struct ListItem<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+}
+
+#[derive(Serialize)]
+pub struct ListResult<'a> {
+    items: &'a [ListItem<'a>],
+    truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_cursor: Option<String>,
+}
+
+impl Capabilities {
+    /// Supply the verified offset, authorized candidates with one lookahead,
+    /// and bytes reserved for the outer transport and MCP envelope.
+    pub fn list_result<'a>(
+        self,
+        query: Query<'_>,
+        cursors: &Cursors,
+        offset: u32,
+        size: PageSize,
+        candidates: &'a [ListItem<'a>],
+        outer_bytes: usize,
+    ) -> Result<ListResult<'a>, ToolError> {
+        use ToolError::LimitExceeded;
+        let kind = self
+            .list_kind(query.operation)?
+            .ok_or(ToolError::ToolUnavailable)?;
+        if candidates.len() > size.candidate_limit() {
+            return Err(LimitExceeded);
+        }
+        for item in candidates {
+            kind.decode(item.id)?;
+            if item.name.len() > MAX_NAME * 4 || item.name.chars().count() > MAX_NAME {
+                return Err(LimitExceeded);
+            }
+        }
+
+        // Reserve a full continuation. A final page omits the cursor and
+        // uses one more byte for false, so it always fits this reservation.
+        let envelope = ListResult {
+            items: &[],
+            truncated: true,
+            next_cursor: Some("0".repeat(CURSOR_LEN)),
+        };
+        let framing = Framing {
+            envelope_bytes: outer_bytes
+                .checked_add(
+                    serde_json::to_vec(&envelope)
+                        .map_err(|_| LimitExceeded)?
+                        .len(),
+                )
+                .ok_or(LimitExceeded)?,
+            separator_bytes: 1,
+        };
+        let page = size.fit(candidates, framing, |item| {
+            serde_json::to_vec(item).map_or(usize::MAX, |bytes| bytes.len())
+        })?;
+        let next_cursor = page
+            .next_offset(offset)?
+            .map(|next| cursors.issue(query, next))
+            .transpose()?;
+        Ok(ListResult {
+            items: page.items,
+            truncated: page.truncated,
+            next_cursor,
+        })
     }
 }
