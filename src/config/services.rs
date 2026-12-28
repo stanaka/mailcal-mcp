@@ -26,6 +26,7 @@ pub enum ConfigError {
     TooLarge,
     InvalidToml,
     InvalidFields,
+    InvalidOverride,
     InvalidUsername,
     InvalidCredential,
     NoService,
@@ -43,10 +44,19 @@ impl std::error::Error for ConfigError {}
 use ConfigError::*;
 
 pub fn parse(input: &str) -> Result<Services, ConfigError> {
+    parse_with_overrides(input, &[])
+}
+
+/// Supply only MAILCAL_ entries, preserving duplicates for validation.
+pub fn parse_with_overrides(
+    input: &str,
+    overrides: &[(&str, &str)],
+) -> Result<Services, ConfigError> {
     if input.len() > 64 * 1024 {
         return Err(TooLarge);
     }
-    let table = input.parse::<Table>().map_err(|_| InvalidToml)?;
+    let mut table = input.parse::<Table>().map_err(|_| InvalidToml)?;
+    super::overrides::apply(&mut table, overrides)?;
     validate(table)
 }
 

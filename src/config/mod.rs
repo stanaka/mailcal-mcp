@@ -1,5 +1,6 @@
 mod credential_name;
 mod loader;
+mod overrides;
 pub mod services;
 
 pub use credential_name::CredentialName;
