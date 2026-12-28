@@ -17,6 +17,26 @@ Handlers must still enforce current resource and sender policy, including access
 to reply and forward sources. Draft creation permission is independent of reading
 the Drafts folder. Never retry an ambiguous draft write.
 
+## List arguments
+
+Call `Capabilities::input_schema` for discovery and `Capabilities::decode_list`
+with current flags for every call. Both look up the exact name first. Disabled
+and unknown tools return `ToolUnavailable`. Only `mail_list_folders` and
+`calendar_list` have contracts here. Other enabled tools return `Ok(None)`.
+Never dispatch on that outcome. Result schemas and handlers are pending.
+
+Pass the original JSON object bytes (at most 1024, including whitespace).
+Bound transport frames separately. Use `{}` for defaults or, for example,
+`{"page_size":10}`. Both fields are optional. Encode `page_size` as an integer
+literal (1–100, default 25) and `cursor` as the unchanged v1 string below.
+Unknown or duplicate fields, nulls and malformed arguments fail with
+`InvalidArguments`. Never log raw input or parser errors.
+
+Decoding checks cursor shape only. Handlers must call `Cursors::position`
+with the current query and authorization even for the first page. Reapply
+folder or calendar policy and time restrictions before counts and pagination,
+then enforce the response limits below. Run `cargo test --locked --test contracts`.
+
 ## Tool errors
 
 `ToolError` supplies a fixed code (up to 32 bytes), message (up to 96 bytes)
