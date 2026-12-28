@@ -5,5 +5,7 @@ edition = "2021"
 license = "MIT"
 
 [dependencies]
+blake3 = "1"
+getrandom = "0.4"
 rustix = { version = "1", features = ["fs"] }
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }

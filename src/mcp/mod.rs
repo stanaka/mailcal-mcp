@@ -1,5 +1,7 @@
+#[cfg_attr(test, allow(dead_code))]
+pub mod cursor;
 pub mod error;
-// The registry test includes this module tree but exercises no IDs or limits.
+// Individual contract tests include the entire module tree.
 #[cfg_attr(test, allow(dead_code))]
 pub mod ids;
 #[cfg_attr(test, allow(dead_code))]

@@ -70,5 +70,32 @@ one extra result when available. It returns the longest whole prefix and marks
 it truncated only when a candidate remains. Resume at the first omitted item.
 For operations requiring complete coverage, reject truncation. An oversized
 envelope or first item, or arithmetic overflow, returns `limit_exceeded` with
-`DoNotRetry`. Run `cargo test --locked --test limits` for examples. Serialization,
-cursor handling and runtime enforcement are pending.
+`DoNotRetry`. Run `cargo test --locked --test limits` for examples. Serialization
+and runtime enforcement are pending.
+
+## Pagination cursors
+
+Create one `Cursors` per server instance. Use `getrandom` for a dedicated
+32-byte OS-random key and fail startup on error. Never persist the key,
+reuse credentials or log keys, queries or cursors. No cursor state is stored.
+Restarting or switching instances invalidates outstanding cursors. Malformed,
+unsupported and mismatched tokens return `invalid_arguments` with `DoNotRetry`.
+Restart the read from page one without a cursor and discard prior pages.
+
+Clients return the 76-byte `v1.<offset>.<tag>` unchanged. Offset and keyed
+BLAKE3 authentication tag use exactly 8 and 64 lowercase hex digits. Only
+the position and repeat use of the same query and position are visible.
+The tag binds the version domain, big-endian u32 offset and five UTF-8
+fields (1–8192 bytes each), each prefixed by its big-endian u32 byte length.
+Handlers must derive canonical fields from validated inputs in fixed order
+including operation, account with endpoint, resource with generation, effective
+filters including defaults (`{}` for none), and ordering with a unique tie-breaker.
+Use unambiguous encodings within fields and preserve significant distinctions.
+
+Call `position` with current authorization on every request, including page one
+(`None`, offset zero). Recheck enabled tools, resource freshness and policy.
+Apply current access and time limits before counting, skipping or returning
+items. Issue the next offset (1–1,000,000) using checked addition of the
+returned count only when more remain. Enforce tighter work limits separately.
+Changes to data or policy may skip or repeat items across pages. Handlers
+are pending. Run `cargo test --locked --test cursors` for examples.
