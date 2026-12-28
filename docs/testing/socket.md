@@ -25,3 +25,10 @@ the open directory and removes only an empty original directory. Tests own
 any replacements or extra files. Coordinate mutations with bind and teardown.
 The identity checks cannot prevent a same-user process racing a filesystem
 operation. A denied bind returns an error without falling back to a shared path.
+
+If directory-relative verification or chmod fails, the fixture closes the
+listener and tries to unlink the socket while its identity still matches the
+initial post-bind snapshot. Retry on the same guard once the path is clear.
+If the first snapshot fails, a recheck fails or the entry changes, cleanup
+leaves the unverified path alone. This can leave a stale socket and its private
+directory. Use a fresh guard in that case.

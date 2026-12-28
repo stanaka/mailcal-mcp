@@ -44,6 +44,60 @@ impl Drop for Extra<'_> {
 }
 
 #[test]
+fn failed_metadata_or_chmod_rolls_back_and_allows_retry() -> io::Result<()> {
+    for fail_metadata in [true, false] {
+        let mut socket = UniqueSocket::new()?;
+        let path = socket.path().to_owned();
+        let error = socket
+            .bind_with(
+                |_| {
+                    assert!(path.exists());
+                    if fail_metadata {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    Ok(rustix::fs::lstat(&path)?)
+                },
+                |_| Err(io::ErrorKind::PermissionDenied.into()),
+            )
+            .unwrap_err();
+        let expected = if fail_metadata {
+            io::ErrorKind::Interrupted
+        } else {
+            io::ErrorKind::PermissionDenied
+        };
+        assert_eq!(error.kind(), expected);
+        assert!(!path.try_exists()?);
+        socket.bind()?;
+        UnixStream::connect(&path)?;
+        drop(socket);
+        assert!(!path.parent().unwrap().try_exists()?);
+    }
+    Ok(())
+}
+
+#[test]
+fn rollback_preserves_replacement_listener() -> io::Result<()> {
+    let mut socket = UniqueSocket::new()?;
+    let path = socket.path().to_owned();
+    let mut replacement = None;
+    let error = socket
+        .bind_with(
+            |_| {
+                fs::remove_file(&path)?;
+                replacement = Some((UnixListener::bind(&path)?, Extra::track(&path)?));
+                Err(io::ErrorKind::Interrupted.into())
+            },
+            |_| panic!("unexpected chmod"),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    drop(socket);
+    UnixStream::connect(&path)?;
+    drop(replacement);
+    Ok(())
+}
+
+#[test]
 fn parallel_sockets_are_private_and_reachable() -> io::Result<()> {
     let workers = [(); 8].map(|_| {
         thread::spawn(|| -> io::Result<_> {
