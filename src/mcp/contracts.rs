@@ -152,8 +152,15 @@ pub struct ListItem<'a> {
 }
 
 #[derive(Serialize)]
-pub struct ListResult<'a> {
-    items: &'a [ListItem<'a>],
+pub struct IdentityItem<'a> {
+    pub id: &'a str,
+    pub address: &'a str,
+    pub is_default: bool,
+}
+
+#[derive(Serialize)]
+pub struct ListResult<'a, T = ListItem<'a>> {
+    items: &'a [T],
     truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     next_cursor: Option<String>,
@@ -188,34 +195,75 @@ impl Capabilities {
             }
         }
 
-        // Reserve a full continuation. A final page omits the cursor and
-        // uses one more byte for false, so it always fits this reservation.
-        let envelope = ListResult {
-            items: &[],
-            truncated: true,
-            next_cursor: Some("0".repeat(CURSOR_LEN)),
-        };
-        let framing = Framing {
-            envelope_bytes: outer_bytes
-                .checked_add(
-                    serde_json::to_vec(&envelope)
-                        .map_err(|_| LimitExceeded)?
-                        .len(),
-                )
-                .ok_or(LimitExceeded)?,
-            separator_bytes: 1,
-        };
-        let page = size.fit(candidates, framing, |item| {
-            serde_json::to_vec(item).map_or(usize::MAX, |bytes| bytes.len())
-        })?;
-        let next_cursor = page
-            .next_offset(offset)?
-            .map(|next| cursors.issue(query, next))
-            .transpose()?;
-        Ok(ListResult {
-            items: page.items,
-            truncated: page.truncated,
-            next_cursor,
-        })
+        build_page(query, cursors, offset, size, candidates, outer_bytes)
     }
+
+    /// Only accept authorized configured identities in stable query order.
+    pub fn identity_result<'a>(
+        self,
+        query: Query<'_>,
+        cursors: &Cursors,
+        offset: u32,
+        size: PageSize,
+        candidates: &'a [IdentityItem<'a>],
+        outer_bytes: usize,
+    ) -> Result<ListResult<'a, IdentityItem<'a>>, ToolError> {
+        if self.list_kind(query.operation)? != Some(ResourceKind::Identity) {
+            return Err(ToolError::ToolUnavailable);
+        }
+        if candidates.len() > size.candidate_limit() {
+            return Err(ToolError::LimitExceeded);
+        }
+        for item in candidates {
+            ResourceKind::Identity.decode(item.id)?;
+            let address = item.address;
+            if address.len() > MAX_ADDRESS * 4 || address.chars().count() > MAX_ADDRESS {
+                return Err(ToolError::LimitExceeded);
+            }
+            if address.is_empty() || address.bytes().any(|b| b.is_ascii_control()) {
+                return Err(InvalidArguments);
+            }
+        }
+        build_page(query, cursors, offset, size, candidates, outer_bytes)
+    }
+}
+
+fn build_page<'a, T: Serialize>(
+    query: Query<'_>,
+    cursors: &Cursors,
+    offset: u32,
+    size: PageSize,
+    candidates: &'a [T],
+    outer_bytes: usize,
+) -> Result<ListResult<'a, T>, ToolError> {
+    use ToolError::LimitExceeded;
+    // Reserve a full continuation. A final page omits the cursor and
+    // uses one more byte for false, so it always fits this reservation.
+    let envelope = ListResult::<T> {
+        items: &[],
+        truncated: true,
+        next_cursor: Some("0".repeat(CURSOR_LEN)),
+    };
+    let framing = Framing {
+        envelope_bytes: outer_bytes
+            .checked_add(
+                serde_json::to_vec(&envelope)
+                    .map_err(|_| LimitExceeded)?
+                    .len(),
+            )
+            .ok_or(LimitExceeded)?,
+        separator_bytes: 1,
+    };
+    let page = size.fit(candidates, framing, |item| {
+        serde_json::to_vec(item).map_or(usize::MAX, |bytes| bytes.len())
+    })?;
+    let next_cursor = page
+        .next_offset(offset)?
+        .map(|next| cursors.issue(query, next))
+        .transpose()?;
+    Ok(ListResult {
+        items: page.items,
+        truncated: page.truncated,
+        next_cursor,
+    })
 }

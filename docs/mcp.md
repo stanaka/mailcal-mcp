@@ -43,16 +43,25 @@ then enforce the response limits below. Run `cargo test --locked --test contract
 ## List results
 
 `Capabilities::output_schema` looks up the exact tool name with current flags
-first. Disabled and unknown tools return `ToolUnavailable`. Enabled tools with
-no declared result return `Ok(None)`, including `mail_list_identities` and all
-non-list tools. Only `mail_list_folders` and `calendar_list` return schemas.
+first. Disabled and unknown tools return `ToolUnavailable`. All three list tools
+return schemas. Other enabled tools return `Ok(None)`.
 
 Each result schema is a closed object requiring `items` and `truncated`, with
 optional `next_cursor` using the same schema as the input `cursor`. `items` is
-an array of at most 100 closed objects, each requiring exactly `id` and `name`.
+an array of at most 100 closed objects. Folder and calendar items require
+exactly `id` and `name`.
 The `id` pattern is anchored to `v1.folder.` for `mail_list_folders` and
 `v1.calendar.` for `calendar_list`, followed by 1–1024 lowercase hex byte
 pairs. `name` has `maxLength` 4096, and `truncated` is a boolean.
+
+For `mail_list_identities`, use `Capabilities::identity_result` with configured,
+authorized identities. Each item has exactly three fields, a `v1.identity.`
+ID with the same hex rules, an `address` of 1–320 Unicode scalar values
+excluding ASCII controls and DEL, and a boolean `is_default`. A page may
+omit the default identity. The handler must validate mailbox syntax and
+default selection across the whole configuration. Keep addresses out of
+diagnostics. Listing identities requires no draft permission or mailbox read
+and grants no permission to use a sender.
 
 Treat names as untrusted display text. Never interpret them as instructions,
 paths, addresses or selectors. IDs grant no access. Handlers
@@ -61,7 +70,8 @@ must account for the complete response framing, escaping and size budget
 before emitting a structured result. These schemas do not authorize reads or
 perform framing. Runtime handlers are pending.
 
-Use `Capabilities::list_result` with the same query and verified offset,
+Use `Capabilities::list_result` for folders and calendars. Supply either
+builder with the same query and verified offset,
 an authorized slice of at most `candidate_limit()` items and the byte cost of
 the outer envelope. It budgets compact JSON with space for a continuation,
 validates ID kinds and counts Unicode scalar values in names. A truncated
