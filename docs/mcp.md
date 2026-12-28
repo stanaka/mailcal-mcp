@@ -21,8 +21,10 @@ the Drafts folder. Never retry an ambiguous draft write.
 
 Call `Capabilities::input_schema` for discovery and `Capabilities::decode_list`
 with current flags for every call. Both look up the exact name first. Disabled
-and unknown tools return `ToolUnavailable`. Only `mail_list_folders` and
-`calendar_list` have contracts here. Other enabled tools return `Ok(None)`.
+and unknown tools return `ToolUnavailable`. The list contract covers
+`mail_list_folders`, `mail_list_identities` and `calendar_list`. Identity
+listing requires only mail access, even when draft creation is disabled.
+Other enabled tools return `Ok(None)`.
 Never dispatch on that outcome. Result schemas and handlers are pending.
 
 Pass the original JSON object bytes (at most 1024, including whitespace).
