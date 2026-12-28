@@ -28,8 +28,21 @@ fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<Optio
     T::deserialize(d).map(Some)
 }
 
+const MAX_ADDRESS: usize = 320;
 const MAX_NAME: usize = 4096;
 const CURSOR_LEN: usize = 76;
+
+fn named_item(pattern: &str) -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "name"],
+        "properties": {
+            "id": {"type": "string", "pattern": pattern},
+            "name": {"type": "string", "maxLength": MAX_NAME}
+        }
+    })
+}
 
 fn cursor_schema() -> Value {
     json!({
@@ -68,6 +81,7 @@ impl Capabilities {
         self.lookup(name).ok_or(ToolError::ToolUnavailable)?;
         Ok(match name {
             "mail_list_folders" => Some(ResourceKind::Folder),
+            "mail_list_identities" => Some(ResourceKind::Identity),
             "calendar_list" => Some(ResourceKind::Calendar),
             _ => None,
         })
@@ -75,9 +89,24 @@ impl Capabilities {
 
     /// None denotes an enabled tool without a declared result contract.
     pub fn output_schema(self, name: &str) -> Result<Option<Value>, ToolError> {
-        let pattern = match self.list_kind(name)? {
-            Some(ResourceKind::Folder) => r"^v1\.folder\.(?:[0-9a-f]{2}){1,1024}$",
-            Some(ResourceKind::Calendar) => r"^v1\.calendar\.(?:[0-9a-f]{2}){1,1024}$",
+        let item = match self.list_kind(name)? {
+            Some(ResourceKind::Folder) => named_item(r"^v1\.folder\.(?:[0-9a-f]{2}){1,1024}$"),
+            Some(ResourceKind::Calendar) => named_item(r"^v1\.calendar\.(?:[0-9a-f]{2}){1,1024}$"),
+            Some(ResourceKind::Identity) => json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id", "address", "is_default"],
+                "properties": {
+                    "id": {"type": "string", "pattern": r"^v1\.identity\.(?:[0-9a-f]{2}){1,1024}$"},
+                    "address": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": MAX_ADDRESS,
+                        "pattern": r"^[^\u0000-\u001F\u007F]+$"
+                    },
+                    "is_default": {"type": "boolean"}
+                }
+            }),
             _ => return Ok(None),
         };
         let schema = json!({
@@ -88,15 +117,7 @@ impl Capabilities {
                 "items": {
                     "type": "array",
                     "maxItems": MAX_RESULTS,
-                    "items": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["id", "name"],
-                        "properties": {
-                            "id": {"type": "string", "pattern": pattern},
-                            "name": {"type": "string", "maxLength": MAX_NAME}
-                        }
-                    }
+                    "items": item
                 },
                 "truncated": {"type": "boolean"},
                 "next_cursor": cursor_schema()
@@ -131,8 +152,15 @@ pub struct ListItem<'a> {
 }
 
 #[derive(Serialize)]
-pub struct ListResult<'a> {
-    items: &'a [ListItem<'a>],
+pub struct IdentityItem<'a> {
+    pub id: &'a str,
+    pub address: &'a str,
+    pub is_default: bool,
+}
+
+#[derive(Serialize)]
+pub struct ListResult<'a, T = ListItem<'a>> {
+    items: &'a [T],
     truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     next_cursor: Option<String>,
@@ -154,6 +182,9 @@ impl Capabilities {
         let kind = self
             .list_kind(query.operation)?
             .ok_or(ToolError::ToolUnavailable)?;
+        if kind == ResourceKind::Identity {
+            return Err(ToolError::ToolUnavailable);
+        }
         if candidates.len() > size.candidate_limit() {
             return Err(LimitExceeded);
         }
@@ -164,34 +195,75 @@ impl Capabilities {
             }
         }
 
-        // Reserve a full continuation. A final page omits the cursor and
-        // uses one more byte for false, so it always fits this reservation.
-        let envelope = ListResult {
-            items: &[],
-            truncated: true,
-            next_cursor: Some("0".repeat(CURSOR_LEN)),
-        };
-        let framing = Framing {
-            envelope_bytes: outer_bytes
-                .checked_add(
-                    serde_json::to_vec(&envelope)
-                        .map_err(|_| LimitExceeded)?
-                        .len(),
-                )
-                .ok_or(LimitExceeded)?,
-            separator_bytes: 1,
-        };
-        let page = size.fit(candidates, framing, |item| {
-            serde_json::to_vec(item).map_or(usize::MAX, |bytes| bytes.len())
-        })?;
-        let next_cursor = page
-            .next_offset(offset)?
-            .map(|next| cursors.issue(query, next))
-            .transpose()?;
-        Ok(ListResult {
-            items: page.items,
-            truncated: page.truncated,
-            next_cursor,
-        })
+        build_page(query, cursors, offset, size, candidates, outer_bytes)
     }
+
+    /// Only accept authorized configured identities in stable query order.
+    pub fn identity_result<'a>(
+        self,
+        query: Query<'_>,
+        cursors: &Cursors,
+        offset: u32,
+        size: PageSize,
+        candidates: &'a [IdentityItem<'a>],
+        outer_bytes: usize,
+    ) -> Result<ListResult<'a, IdentityItem<'a>>, ToolError> {
+        if self.list_kind(query.operation)? != Some(ResourceKind::Identity) {
+            return Err(ToolError::ToolUnavailable);
+        }
+        if candidates.len() > size.candidate_limit() {
+            return Err(ToolError::LimitExceeded);
+        }
+        for item in candidates {
+            ResourceKind::Identity.decode(item.id)?;
+            let address = item.address;
+            if address.len() > MAX_ADDRESS * 4 || address.chars().count() > MAX_ADDRESS {
+                return Err(ToolError::LimitExceeded);
+            }
+            if address.is_empty() || address.bytes().any(|b| b.is_ascii_control()) {
+                return Err(InvalidArguments);
+            }
+        }
+        build_page(query, cursors, offset, size, candidates, outer_bytes)
+    }
+}
+
+fn build_page<'a, T: Serialize>(
+    query: Query<'_>,
+    cursors: &Cursors,
+    offset: u32,
+    size: PageSize,
+    candidates: &'a [T],
+    outer_bytes: usize,
+) -> Result<ListResult<'a, T>, ToolError> {
+    use ToolError::LimitExceeded;
+    // Reserve a full continuation. A final page omits the cursor and
+    // uses one more byte for false, so it always fits this reservation.
+    let envelope = ListResult::<T> {
+        items: &[],
+        truncated: true,
+        next_cursor: Some("0".repeat(CURSOR_LEN)),
+    };
+    let framing = Framing {
+        envelope_bytes: outer_bytes
+            .checked_add(
+                serde_json::to_vec(&envelope)
+                    .map_err(|_| LimitExceeded)?
+                    .len(),
+            )
+            .ok_or(LimitExceeded)?,
+        separator_bytes: 1,
+    };
+    let page = size.fit(candidates, framing, |item| {
+        serde_json::to_vec(item).map_or(usize::MAX, |bytes| bytes.len())
+    })?;
+    let next_cursor = page
+        .next_offset(offset)?
+        .map(|next| cursors.issue(query, next))
+        .transpose()?;
+    Ok(ListResult {
+        items: page.items,
+        truncated: page.truncated,
+        next_cursor,
+    })
 }

@@ -202,7 +202,7 @@ fn output_schema_gates_current_lookup_and_omits_unsupported_tools() {
         Capabilities::default().output_schema("mail_create_draft"),
         Err(ToolUnavailable)
     );
-    assert_eq!(ALL.output_schema(IDENTITIES), Ok(None));
+    let identities = ALL.output_schema(IDENTITIES).unwrap().unwrap();
     for tool in ALL.list().filter(|t| !LISTS.contains(&t.name)) {
         assert_eq!(ALL.output_schema(tool.name), Ok(None));
     }
@@ -212,16 +212,50 @@ fn output_schema_gates_current_lookup_and_omits_unsupported_tools() {
     };
     assert!(read_only.output_schema(MAIL).unwrap().is_some());
     assert_eq!(read_only.output_schema(CAL), Err(ToolUnavailable));
-    assert_eq!(read_only.output_schema(IDENTITIES), Ok(None));
+    assert_eq!(
+        read_only.output_schema(IDENTITIES).unwrap().unwrap(),
+        identities
+    );
 }
 
 #[test]
 fn list_result_schemas_match_kind_and_input_cursor() {
-    for (name, kind) in [(MAIL, "folder"), (CAL, "calendar")] {
+    for (name, kind) in [
+        (MAIL, "folder"),
+        (CAL, "calendar"),
+        (IDENTITIES, "identity"),
+    ] {
         let schema = ALL.output_schema(name).unwrap().unwrap();
         let input = ALL.input_schema(name).unwrap().unwrap();
         let cursor = input["properties"]["cursor"].clone();
         let id_pattern = format!(r"^v1\.{kind}\.(?:[0-9a-f]{{2}}){{1,1024}}$");
+        let item = if kind == "identity" {
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id", "address", "is_default"],
+                "properties": {
+                    "id": {"type": "string", "pattern": id_pattern},
+                    "address": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 320,
+                        "pattern": r"^[^\u0000-\u001F\u007F]+$"
+                    },
+                    "is_default": {"type": "boolean"}
+                }
+            })
+        } else {
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id", "name"],
+                "properties": {
+                    "id": {"type": "string", "pattern": id_pattern},
+                    "name": {"type": "string", "maxLength": 4096}
+                }
+            })
+        };
         assert_eq!(
             schema,
             json!({
@@ -232,15 +266,7 @@ fn list_result_schemas_match_kind_and_input_cursor() {
                     "items": {
                         "type": "array",
                         "maxItems": 100,
-                        "items": {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "required": ["id", "name"],
-                            "properties": {
-                                "id": {"type": "string", "pattern": id_pattern},
-                                "name": {"type": "string", "maxLength": 4096}
-                            }
-                        }
+                        "items": item
                     },
                     "truncated": {"type": "boolean"},
                     "next_cursor": cursor
@@ -331,4 +357,127 @@ fn structured_pages_preserve_inert_names_and_resume_after_returned_items() {
         )
         .is_ok());
     }
+}
+
+#[test]
+fn identity_pages_are_mail_only_and_keep_addresses_out_of_errors() {
+    use mcp::{contracts::IdentityItem, limits::PageSize};
+    use redaction::markers::ADDRESS;
+    let mail = Capabilities {
+        mail: true,
+        ..Default::default()
+    };
+    let query = Query {
+        operation: IDENTITIES,
+        account: "example",
+        resource: "configured",
+        filters: "{}",
+        ordering: "id",
+    };
+    let keys = Cursors::new().unwrap();
+    let size = PageSize::new(Some(1)).unwrap();
+    let first = IdentityItem {
+        id: "v1.identity.01",
+        address: ADDRESS,
+        is_default: true,
+    };
+    let second = IdentityItem {
+        id: "v1.identity.02",
+        address: "other@example.invalid",
+        is_default: false,
+    };
+    let rows = [first, second];
+    let render = |caps: Capabilities, items: &[IdentityItem<'_>], outer| {
+        caps.identity_result(query, &keys, 0, size, items, outer)
+            .map(|page| serde_json::to_value(page).unwrap())
+    };
+    let page = render(mail, &rows, 0).unwrap();
+    assert_eq!(
+        page["items"],
+        json!([{"id":"v1.identity.01", "address":ADDRESS, "is_default":true}])
+    );
+    redaction::check_result(&serde_json::to_vec(&page).unwrap(), &[ADDRESS]).unwrap();
+    let position = |page: &serde_json::Value| {
+        keys.position(query, page["next_cursor"].as_str(), |_| Ok(()))
+            .unwrap()
+    };
+    let offset = position(&page);
+    assert_eq!(offset, 1);
+    let third = IdentityItem {
+        id: "v1.identity.03",
+        address: "last@example.invalid",
+        is_default: false,
+    };
+    let second = IdentityItem { ..rows[1] };
+    let rest = [second, third];
+    let next = mail
+        .identity_result(query, &keys, offset, size, &rest, 0)
+        .unwrap();
+    let next = serde_json::to_value(next).unwrap();
+    let offset = position(&next);
+    assert_eq!(offset, 2);
+    let last = mail
+        .identity_result(query, &keys, offset, size, &rest[1..], 0)
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(last).unwrap(),
+        json!({
+            "items":[{"id":"v1.identity.03","address":"last@example.invalid","is_default":false}],
+            "truncated":false
+        })
+    );
+    assert!(mail.lookup("mail_create_draft").is_none());
+    assert_eq!(render(mail, &rows, usize::MAX), Err(LimitExceeded));
+    assert!(matches!(
+        mail.list_result(query, &keys, 0, size, &[], 0),
+        Err(ToolUnavailable)
+    ));
+    assert!(matches!(
+        mail.identity_result(
+            Query {
+                operation: MAIL,
+                ..query
+            },
+            &keys,
+            0,
+            size,
+            &[],
+            0
+        ),
+        Err(ToolUnavailable)
+    ));
+    let wrong = IdentityItem {
+        id: "v1.folder.01",
+        ..rows[0]
+    };
+    assert_eq!(
+        render(Capabilities::default(), std::slice::from_ref(&wrong), 0),
+        Err(ToolUnavailable)
+    );
+    assert_eq!(render(mail, &[wrong], 0), Err(InvalidArguments));
+    for address in ["", &format!("{ADDRESS}\r\nBcc: hidden"), "a\x7f"] {
+        let err = render(mail, &[IdentityItem { address, ..rows[0] }], 0).unwrap_err();
+        assert_eq!(err, InvalidArguments);
+        redaction::check_diagnostics(format!("{err:?} {err}").as_bytes()).unwrap();
+    }
+    assert_eq!(
+        render(
+            mail,
+            &[IdentityItem {
+                address: &"x".repeat(321),
+                ..rows[0]
+            }],
+            0
+        ),
+        Err(LimitExceeded)
+    );
+    assert!(render(
+        mail,
+        &[IdentityItem {
+            address: &"é".repeat(320),
+            ..rows[0]
+        }],
+        0
+    )
+    .is_ok());
 }
