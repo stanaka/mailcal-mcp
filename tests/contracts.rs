@@ -72,6 +72,25 @@ fn list_contracts_match_page_and_cursor_limits() {
             let args = decode(&json!({"page_size":size,"cursor":token}).to_string());
             assert_eq!(args.page_size.candidate_limit(), size + 1);
             assert_eq!(args.cursor.as_deref(), Some(token.as_str()));
+            assert_eq!(
+                keys.position(query, args.cursor.as_deref(), |_| Ok(())),
+                Ok(1)
+            );
+            assert_eq!(
+                keys.position(query, args.cursor.as_deref(), |_| Err(ResourceUnavailable)),
+                Err(ResourceUnavailable)
+            );
+            assert_eq!(
+                keys.position(
+                    Query {
+                        operation: if name == MAIL { CAL } else { MAIL },
+                        ..query
+                    },
+                    args.cursor.as_deref(),
+                    |_| Ok(())
+                ),
+                Err(InvalidArguments)
+            );
         }
         for bad in [
             &token[1..],
