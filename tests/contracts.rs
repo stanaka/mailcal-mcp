@@ -292,6 +292,21 @@ fn structured_pages_preserve_inert_names_and_resume_after_returned_items() {
         let outer = MAX_RESPONSE_BYTES - serde_json::to_vec(&page).unwrap().len();
         assert_eq!(result(current, &rows, outer), Ok(page));
         assert_eq!(result(current, &rows, outer + 1), Err(LimitExceeded));
+        let second = serde_json::to_vec(&rows[1]).unwrap().len() + 1;
+        let [first, other] = rows;
+        let three = [first, other, ListItem { id, name }];
+        assert_eq!(result(current, &three, 0), Err(LimitExceeded));
+        let larger = PageSize::new(Some(3)).unwrap();
+        let two = current
+            .list_result(query, &keys, 7, larger, &three, outer - second)
+            .unwrap();
+        let two = serde_json::to_value(two).unwrap();
+        assert_eq!(two["items"], json!(&three[..2]));
+        assert_eq!(two["truncated"], true);
+        assert_eq!(
+            keys.position(query, two["next_cursor"].as_str(), |_| Ok(())),
+            Ok(9)
+        );
         let wrong = [ListItem {
             id: "v1.message.00",
             name,
