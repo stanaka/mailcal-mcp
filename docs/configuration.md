@@ -2,7 +2,7 @@
 
 The binary still supports only `--version`. `config::services::parse` accepts
 up to 64 KiB of UTF-8 TOML in memory. It performs no file or network access.
-Startup, environment overrides and endpoint selection are pending.
+Startup, process environment collection and endpoint selection are pending.
 
 ```toml
 draft_creation = false
@@ -29,6 +29,28 @@ Omit `http_bearer_credential` to leave HTTP bearer authentication disabled.
 The `toml` crate handles syntax, duplicate keys and nesting limits. Only
 `std`, `parse` and `serde` are enabled to decode a table for separate schema
 validation. Run `cargo test --locked --test config_toml` for parser checks.
+
+## Injected environment overrides
+
+Pass all `MAILCAL_` entries as UTF-8 name/value pairs to
+`config::services::parse_with_overrides(toml, entries)`. Preserve duplicates.
+The parser reads no process state and rejects duplicate names and any supplied
+name outside this case-sensitive list.
+
+| Name | TOML field | Example value |
+| --- | --- | --- |
+| `MAILCAL_MAIL_USERNAME` | `mail.username` | `reader@example.invalid` |
+| `MAILCAL_MAIL_CREDENTIAL` | `mail.credential` | `shared-key` |
+| `MAILCAL_CALENDAR_USERNAME` | `calendar.username` | `reader@example.invalid` |
+| `MAILCAL_CALENDAR_CREDENTIAL` | `calendar.credential` | `shared-key` |
+| `MAILCAL_HTTP_BEARER_CREDENTIAL` | `http_bearer_credential` | `http-token` |
+| `MAILCAL_DRAFT_CREATION` | `draft_creation` | `false` |
+
+Values are literal strings except for draft permission, which accepts only
+`true` or `false`. Supply credential filenames only. Overrides replace matching
+TOML values before validation. Wrong TOML types and unknown fields still fail.
+Either account field enables its service, so the merged account must include
+both fields. Empty values cannot disable a service or authentication.
 
 ## Credential references
 
