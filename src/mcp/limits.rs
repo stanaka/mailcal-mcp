@@ -3,6 +3,7 @@ use super::error::ToolError;
 pub const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 pub const MAX_RESULTS: usize = 100;
 const DEFAULT_RESULTS: usize = 25;
+pub(super) const MAX_CURSOR_OFFSET: u32 = 1_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PageSize(usize);
@@ -19,6 +20,28 @@ pub struct Page<'a, T> {
     pub items: &'a [T],
     pub truncated: bool,
     pub budgeted_bytes: usize,
+}
+
+impl<T> Page<'_, T> {
+    /// Return the cursor offset for the next page, or `None` on the final page.
+    ///
+    /// Truncated pages advance by the number of items returned. Returns
+    /// `ToolError::LimitExceeded` on zero progress, overflow, or if the next
+    /// offset exceeds `MAX_CURSOR_OFFSET`.
+    pub fn next_offset(&self, current: u32) -> Result<Option<u32>, ToolError> {
+        if !self.truncated {
+            return Ok(None);
+        }
+        let count = u32::try_from(self.items.len()).map_err(|_| ToolError::LimitExceeded)?;
+        if count == 0 {
+            return Err(ToolError::LimitExceeded);
+        }
+        let next = current.checked_add(count).ok_or(ToolError::LimitExceeded)?;
+        if next > MAX_CURSOR_OFFSET {
+            return Err(ToolError::LimitExceeded);
+        }
+        Ok(Some(next))
+    }
 }
 
 impl PageSize {

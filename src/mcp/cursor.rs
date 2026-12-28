@@ -1,4 +1,5 @@
 use super::error::ToolError::{self, InvalidArguments};
+use super::limits::MAX_CURSOR_OFFSET;
 
 // Keep both key and query out of Debug output.
 pub struct Cursors([u8; 32]);
@@ -40,7 +41,7 @@ impl Cursors {
     }
 
     fn tag(&self, fields: [&str; 5], offset: u32) -> Result<blake3::Hash, ToolError> {
-        if !(1..=1_000_000).contains(&offset) {
+        if !(1..=MAX_CURSOR_OFFSET).contains(&offset) {
             return Err(InvalidArguments);
         }
         let mut mac = blake3::Hasher::new_keyed(&self.0);
