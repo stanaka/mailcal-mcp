@@ -42,6 +42,13 @@ const TOOLS: &[(&str, Requirement)] = &[
 ];
 
 impl Capabilities {
+    pub(super) fn has_list_contract(self, name: &str) -> Result<bool, super::error::ToolError> {
+        let tool = self
+            .lookup(name)
+            .ok_or(super::error::ToolError::ToolUnavailable)?;
+        Ok(matches!(tool.name, "mail_list_folders" | "calendar_list"))
+    }
+
     pub fn list(self) -> impl Iterator<Item = Tool> {
         TOOLS.iter().filter_map(move |&(name, requirement)| {
             let access = match requirement {
