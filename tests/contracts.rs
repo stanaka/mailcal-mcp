@@ -17,10 +17,17 @@ const ALL: Capabilities = Capabilities {
 };
 const MAIL: &str = "mail_list_folders";
 const CAL: &str = "calendar_list";
+const IDENTITIES: &str = "mail_list_identities";
+const LISTS: [&str; 3] = [MAIL, CAL, IDENTITIES];
 
 #[test]
 fn current_lookup_precedes_parsing() {
-    for (name, mail) in [(MAIL, false), (CAL, true), ("mail_list_folders ", true)] {
+    for (name, mail) in [
+        (MAIL, false),
+        (IDENTITIES, false),
+        (CAL, true),
+        ("mail_list_folders ", true),
+    ] {
         let current = Capabilities {
             mail,
             calendar: !mail,
@@ -34,16 +41,30 @@ fn current_lookup_precedes_parsing() {
             ));
         }
     }
-    for tool in ALL.list().filter(|t| !matches!(t.name, MAIL | CAL)) {
+    for tool in ALL.list().filter(|t| !LISTS.contains(&t.name)) {
         assert_eq!(ALL.input_schema(tool.name), Ok(None));
         assert!(matches!(ALL.decode_list(tool.name, b"{}"), Ok(None)));
     }
 }
 
 #[test]
+fn listing_identities_requires_only_mail() {
+    let read_only = Capabilities {
+        mail: true,
+        ..Capabilities::default()
+    };
+    let schema = read_only.input_schema(IDENTITIES).unwrap().unwrap();
+    assert_eq!(schema, ALL.input_schema(IDENTITIES).unwrap().unwrap());
+    let args = read_only.decode_list(IDENTITIES, b"{}").unwrap().unwrap();
+    assert!(args.cursor.is_none());
+    assert!(read_only.lookup("mail_create_draft").is_none());
+    reject(IDENTITIES, r#"{"sender":"unconfigured"}"#);
+}
+
+#[test]
 fn list_contracts_match_page_and_cursor_limits() {
     let keys = Cursors::new().unwrap();
-    for name in [MAIL, CAL] {
+    for name in LISTS {
         let query = Query {
             operation: name,
             account: "example",
@@ -113,7 +134,7 @@ fn reject(name: &str, s: &str) {
 #[test]
 fn decoding_checks_original_bytes_and_unescaped_field_names() {
     let cursor = format!("v1.00000001.{}", "a".repeat(64));
-    for name in [MAIL, CAL] {
+    for name in LISTS {
         let single = format!(r#"{{"\u0063ursor":"{cursor}"}}"#);
         let args = ALL.decode_list(name, single.as_bytes()).unwrap().unwrap();
         assert_eq!(args.cursor.as_deref(), Some(cursor.as_str()));

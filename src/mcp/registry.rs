@@ -46,7 +46,10 @@ impl Capabilities {
         let tool = self
             .lookup(name)
             .ok_or(super::error::ToolError::ToolUnavailable)?;
-        Ok(matches!(tool.name, "mail_list_folders" | "calendar_list"))
+        Ok(matches!(
+            tool.name,
+            "mail_list_folders" | "mail_list_identities" | "calendar_list"
+        ))
     }
 
     pub fn list(self) -> impl Iterator<Item = Tool> {
