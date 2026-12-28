@@ -2,6 +2,9 @@ mod credential_name;
 mod loader;
 mod overrides;
 pub mod services;
+// Integration tests include config by path and exercise different subsets.
+#[cfg_attr(test, allow(dead_code))]
+pub mod startup;
 
 pub use credential_name::CredentialName;
 pub use loader::{load_credential, Credential};

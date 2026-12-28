@@ -2,7 +2,7 @@
 
 The binary still supports only `--version`. `config::services::parse` accepts
 up to 64 KiB of UTF-8 TOML in memory. It performs no file or network access.
-Startup, process environment collection and endpoint selection are pending.
+CLI startup wiring, process environment collection and endpoint selection are pending.
 
 ```toml
 draft_creation = false
@@ -80,3 +80,15 @@ final LF or CRLF. The loader removes that ending, preserves spaces and rejects
 control characters. Protocol-specific validation belongs to the caller.
 Missing, unreadable or invalid files return sanitized errors. Run
 `cargo test --locked --test credentials` for isolated file and redaction tests.
+
+## Startup preparation
+
+Call `config::startup::prepare(toml, entries, explicit, credentials_directory)`
+with the override pairs above and optional directory paths. Preparation validates
+the merged settings first, then reads each distinct required filename once per
+call. Only enabled accounts and a configured HTTP bearer require files. Any
+failure returns a sanitized error without a partial configuration.
+
+The returned `ReadyConfig` holds the resolved credentials in memory. Preparation
+opens no network connections. Run `cargo test --locked --test startup` to check
+resolution, failure handling and redaction with synthetic files.
