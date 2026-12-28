@@ -181,3 +181,71 @@ fn malformed_arguments_are_rejected_without_echoing_input() {
         .is_ok());
     reject(CAL, &format!("{:1025}", "{}"));
 }
+
+#[test]
+fn output_schema_gates_current_lookup_and_omits_unsupported_tools() {
+    for (name, mail) in [
+        (MAIL, false),
+        (IDENTITIES, false),
+        (CAL, true),
+        ("mail_list_folders ", true),
+        ("unknown", false),
+    ] {
+        let current = Capabilities {
+            mail,
+            calendar: !mail,
+            ..ALL
+        };
+        assert_eq!(current.output_schema(name), Err(ToolUnavailable));
+    }
+    assert_eq!(
+        Capabilities::default().output_schema("mail_create_draft"),
+        Err(ToolUnavailable)
+    );
+    assert_eq!(ALL.output_schema(IDENTITIES), Ok(None));
+    for tool in ALL.list().filter(|t| !LISTS.contains(&t.name)) {
+        assert_eq!(ALL.output_schema(tool.name), Ok(None));
+    }
+    let read_only = Capabilities {
+        mail: true,
+        ..Capabilities::default()
+    };
+    assert!(read_only.output_schema(MAIL).unwrap().is_some());
+    assert_eq!(read_only.output_schema(CAL), Err(ToolUnavailable));
+    assert_eq!(read_only.output_schema(IDENTITIES), Ok(None));
+}
+
+#[test]
+fn list_result_schemas_match_kind_and_input_cursor() {
+    for (name, kind) in [(MAIL, "folder"), (CAL, "calendar")] {
+        let schema = ALL.output_schema(name).unwrap().unwrap();
+        let input = ALL.input_schema(name).unwrap().unwrap();
+        let cursor = input["properties"]["cursor"].clone();
+        let id_pattern = format!(r"^v1\.{kind}\.(?:[0-9a-f]{{2}}){{1,1024}}$");
+        assert_eq!(
+            schema,
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["items", "truncated"],
+                "properties": {
+                    "items": {
+                        "type": "array",
+                        "maxItems": 100,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["id", "name"],
+                            "properties": {
+                                "id": {"type": "string", "pattern": id_pattern},
+                                "name": {"type": "string", "maxLength": 4096}
+                            }
+                        }
+                    },
+                    "truncated": {"type": "boolean"},
+                    "next_cursor": cursor
+                }
+            })
+        );
+    }
+}

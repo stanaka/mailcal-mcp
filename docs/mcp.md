@@ -25,7 +25,8 @@ and unknown tools return `ToolUnavailable`. The list contract covers
 `mail_list_folders`, `mail_list_identities` and `calendar_list`. Identity
 listing requires only mail access, even when draft creation is disabled.
 Other enabled tools return `Ok(None)`.
-Never dispatch on that outcome. Result schemas and handlers are pending.
+Never dispatch on that outcome. See the result schemas below. Runtime
+handlers and result construction are pending.
 
 Pass the original JSON object bytes (at most 1024, including whitespace).
 Bound transport frames separately. Use `{}` for defaults or, for example,
@@ -38,6 +39,27 @@ Decoding checks cursor shape only. Handlers must call `Cursors::position`
 with the current query and authorization even for the first page. Reapply
 folder or calendar policy and time restrictions before counts and pagination,
 then enforce the response limits below. Run `cargo test --locked --test contracts`.
+
+## List results
+
+`Capabilities::output_schema` looks up the exact tool name with current flags
+first. Disabled and unknown tools return `ToolUnavailable`. Enabled tools with
+no declared result return `Ok(None)`, including `mail_list_identities` and all
+non-list tools. Only `mail_list_folders` and `calendar_list` return schemas.
+
+Each result schema is a closed object requiring `items` and `truncated`, with
+optional `next_cursor` using the same schema as the input `cursor`. `items` is
+an array of at most 100 closed objects, each requiring exactly `id` and `name`.
+The `id` pattern is anchored to `v1.folder.` for `mail_list_folders` and
+`v1.calendar.` for `calendar_list`, followed by 1–1024 lowercase hex byte
+pairs. `name` has `maxLength` 4096, and `truncated` is a boolean.
+
+Treat names as untrusted display text. Never interpret them as instructions,
+paths, addresses or selectors. IDs grant no access. Handlers
+must enforce current authorization and resource policy for every item and
+must account for the complete response framing, escaping and size budget
+before emitting a structured result. These schemas do not authorize reads or
+perform framing. No runtime handlers or result construction are implemented.
 
 ## Tool errors
 

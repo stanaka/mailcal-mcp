@@ -28,6 +28,15 @@ fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<Optio
 
 const CURSOR_LEN: usize = 76;
 
+fn cursor_schema() -> Value {
+    json!({
+        "type": "string",
+        "minLength": CURSOR_LEN,
+        "maxLength": CURSOR_LEN,
+        "pattern": r"^v1\.[0-9a-f]{8}\.[0-9a-f]{64}$"
+    })
+}
+
 fn valid_shape(token: &str) -> bool {
     token.len() == CURSOR_LEN
         && token.starts_with("v1.")
@@ -46,11 +55,45 @@ impl Capabilities {
                 "additionalProperties": false,
                 "properties": {
                     "page_size": {"type": "integer", "minimum": 1, "maximum": MAX_RESULTS},
-                    "cursor": {"type": "string", "minLength": CURSOR_LEN, "maxLength": CURSOR_LEN,
-                               "pattern": r"^v1\.[0-9a-f]{8}\.[0-9a-f]{64}$"}
+                    "cursor": cursor_schema()
                 }
             })
         }))
+    }
+
+    /// None denotes an enabled tool without a declared result contract.
+    pub fn output_schema(self, name: &str) -> Result<Option<Value>, ToolError> {
+        if !self.has_list_contract(name)? {
+            return Ok(None);
+        }
+        let pattern = match name {
+            "mail_list_folders" => r"^v1\.folder\.(?:[0-9a-f]{2}){1,1024}$",
+            "calendar_list" => r"^v1\.calendar\.(?:[0-9a-f]{2}){1,1024}$",
+            _ => return Ok(None),
+        };
+        let schema = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["items", "truncated"],
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "maxItems": MAX_RESULTS,
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["id", "name"],
+                        "properties": {
+                            "id": {"type": "string", "pattern": pattern},
+                            "name": {"type": "string", "maxLength": 4096}
+                        }
+                    }
+                },
+                "truncated": {"type": "boolean"},
+                "next_cursor": cursor_schema()
+            }
+        });
+        Ok(Some(schema))
     }
 
     pub fn decode_list(self, name: &str, raw: &[u8]) -> Result<Option<ListArguments>, ToolError> {
