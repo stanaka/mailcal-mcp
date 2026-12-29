@@ -78,8 +78,9 @@ manual corrections, reassignment and review findings separately.
 
 ## Trust boundary
 
-Only broker `verify` and adapter `preflight`, `status` and `result` are
-eligible for automatic approval under local project rules. Keep `edit` separately approved.
+Automatic approval of installed helper commands does not authorize
+disclosure of arbitrary data. Inspect the exact selected files and task
+before any edit or dispatch. Use only the installed project helpers.
 Never allowlist a general shell, Python interpreter or arbitrary profile.
 The broker must start outside a parent sandbox. Fail closed if Seatbelt
 cannot start. Use trusted build inputs, dependencies and tools. The pinned
@@ -175,14 +176,25 @@ Use `summary ID` for compact progress and failure details. For an edit in
 `needs_reassignment`, confirm worker exit and run `takeover ID` from the
 primary checkout before making coordinator edits. This verifies the clean
 original child and settled dispatch. The coordinator owns verification and
-review. After merge, use `cleanup ID merged` for the `coordinator_owned`
+review. After merge, use `finish ID` for the `coordinator_owned`
 child with the usual tree and terminal checks.
 
-After confirming all child sessions have exited, use `cleanup ID verified`
-for offline verification or `cleanup ID merged` when the committed child
-tree matches origin/main. Orca may also open a separate shell. Inspect its
-identity and activity before closing only that idle startup shell. Keep
-unproven terminals and branches. Use `cleanup ID abandon` only after explicit
+Use `terminals ID` for child terminal roles and verdicts without previews.
+For focused locked tests on a commit, use the installed broker's `verify`
+with `"checks":["contracts","ids","registry"]` and the full revision.
+Uncommitted changes need separate local testing.
+
+Use `close-idle ID` only for a separate startup shell. The adapter records
+its identity and output timestamp before worker launch. It requires the same
+local shell alone at an unchanged prompt after worker exit and rechecks
+before closing that pane. If the shell was used, changed or cannot be
+identified, leave it open for inspection. Orca cannot atomically check
+activity and close a pane. Avoid interacting with it during this step.
+
+Once all sessions have exited, `finish ID` selects verified cleanup for
+completed offline checks or merged cleanup for applied and coordinator-owned
+edits. It checks the clean checkout and requires the committed edit tree to
+match origin/main. No force option is available. Use `cleanup ID abandon` only after explicit
 abandonment, with a clean original base. For a confirmed missing workspace,
 `cleanup ID absent` reconciles the record without deleting a checkout.
 Do not force cleanup. A stuck supervised dispatch needs coordinator recovery.
@@ -190,6 +202,14 @@ Do not force cleanup. A stuck supervised dispatch needs coordinator recovery.
 The private state directory is ~/.codex/mailcal-orca. Successful cleanup
 drops task and patch content. At the next start the adapter removes closed
 records older than 30 days and keeps room for 200 total assignments.
-The standalone broker and its aggregate metrics remain available. Never
-grant automatic approval for arbitrary terminal commands, edit jobs,
-patch application, cleanup or unrestricted omp.
+The standalone broker and its aggregate metrics remain available.
+Local project rules may approve the installed broker's bounded jobs,
+budget and metrics commands, and the adapter's monitoring, start, apply,
+takeover, close-idle and finish operations. Review every external disclosure
+and the complete patch before invoking the corresponding command.
+Keep raw cleanup, arbitrary terminal commands and unrestricted omp manual.
+
+The broker's `metrics` command reads local aggregates. From the primary
+checkout, `record` replaces the accepted line, rework line and finding
+counts for an existing assignment. Each must be an integer from 0 to
+100,000. Neither command sends data externally.
