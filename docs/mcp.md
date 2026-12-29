@@ -24,7 +24,7 @@ with current flags for every call. Both look up the exact name first. Disabled
 and unknown tools return `ToolUnavailable`. The list contract covers
 `mail_list_folders`, `mail_list_identities` and `calendar_list`. Identity
 listing requires only mail access, even when draft creation is disabled.
-Other enabled tools return `Ok(None)`.
+The list decoder returns `Ok(None)` for other enabled tools.
 Never dispatch on that outcome. See the result schemas below. Runtime
 handlers are pending.
 
@@ -39,6 +39,19 @@ Decoding checks cursor shape only. Handlers must call `Cursors::position`
 with the current query and authorization even for the first page. Reapply
 folder or calendar policy and time restrictions before counts and pagination,
 then enforce the response limits below. Run `cargo test --locked --test contracts`.
+
+## Message retrieval arguments
+
+Use `Capabilities::decode_mail_get` with current capabilities and the
+original JSON object bytes. The only field is `message_id`, for example
+`{"message_id":"v1.message.00ff"}`. The 4096-byte limit includes whitespace
+and escapes. Missing, duplicate or extra fields, wrong kinds and malformed
+IDs fail with `InvalidArguments`. Unknown and disabled tools fail before
+parsing. Other enabled operations return `Ok(None)`.
+
+The decoded key is untrusted. The #8 handler must check account binding,
+mailbox, UIDVALIDITY, UID and current access before fetching without marking
+the message read. The output contract and runtime handler are pending.
 
 ## List results
 

@@ -19,6 +19,7 @@ const MAIL: &str = "mail_list_folders";
 const CAL: &str = "calendar_list";
 const IDENTITIES: &str = "mail_list_identities";
 const LISTS: [&str; 3] = [MAIL, CAL, IDENTITIES];
+const MAIL_GET: &str = "mail_get";
 
 #[test]
 fn current_lookup_precedes_parsing() {
@@ -42,9 +43,149 @@ fn current_lookup_precedes_parsing() {
         }
     }
     for tool in ALL.list().filter(|t| !LISTS.contains(&t.name)) {
-        assert_eq!(ALL.input_schema(tool.name), Ok(None));
+        if tool.name == MAIL_GET {
+            assert!(ALL.input_schema(tool.name).unwrap().is_some());
+        } else {
+            assert_eq!(ALL.input_schema(tool.name), Ok(None));
+        }
         assert!(matches!(ALL.decode_list(tool.name, b"{}"), Ok(None)));
     }
+}
+
+#[test]
+fn mail_get_contract_is_mail_only_and_decodes_message_keys() {
+    let schema = ALL.input_schema(MAIL_GET).unwrap().unwrap();
+    assert_eq!(
+        schema,
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["message_id"],
+            "properties": {
+                "message_id": {
+                    "type": "string",
+                    "pattern": r"^v1\.message\.(?:[0-9a-f]{2}){1,1024}$"
+                }
+            }
+        })
+    );
+    let read_only = Capabilities {
+        mail: true,
+        ..Capabilities::default()
+    };
+    assert_eq!(read_only.input_schema(MAIL_GET).unwrap().unwrap(), schema);
+    assert_eq!(ALL.output_schema(MAIL_GET), Ok(None));
+    for current in [
+        Capabilities::default(),
+        Capabilities {
+            mail: false,
+            calendar: true,
+            ..ALL
+        },
+    ] {
+        assert_eq!(current.input_schema(MAIL_GET), Err(ToolUnavailable));
+        assert_eq!(
+            current.decode_mail_get(MAIL_GET, b"not json"),
+            Err(ToolUnavailable)
+        );
+    }
+    for name in ["mail_get ", "unknown"] {
+        assert_eq!(ALL.input_schema(name), Err(ToolUnavailable));
+        assert_eq!(ALL.decode_mail_get(name, b"not json"), Err(ToolUnavailable));
+    }
+    for name in LISTS {
+        assert!(matches!(ALL.decode_mail_get(name, b"not json"), Ok(None)));
+    }
+
+    let key = read_only
+        .decode_mail_get(MAIL_GET, br#"{"message_id":"v1.message.00ff"}"#)
+        .unwrap()
+        .unwrap();
+    assert_eq!(key.as_bytes(), &[0x00, 0xff]);
+    let escaped = br#"{"\u006dessage_id":"v1.message.ab"}"#;
+    assert_eq!(
+        ALL.decode_mail_get(MAIL_GET, escaped)
+            .unwrap()
+            .unwrap()
+            .as_bytes(),
+        &[0xab]
+    );
+    let whitespace = b" \n{\"message_id\":\"v1.message.7b\"}\t";
+    assert_eq!(
+        ALL.decode_mail_get(MAIL_GET, whitespace)
+            .unwrap()
+            .unwrap()
+            .as_bytes(),
+        &[0x7b]
+    );
+}
+
+#[test]
+fn mail_get_rejects_malformed_or_private_arguments() {
+    let reject = |raw: &str| {
+        let error = ALL.decode_mail_get(MAIL_GET, raw.as_bytes()).unwrap_err();
+        assert_eq!(error, InvalidArguments);
+        redaction::check_diagnostics(format!("{error:?} {error}").as_bytes()).unwrap();
+    };
+    for raw in [
+        "",
+        "{",
+        "{}{}",
+        "null",
+        "[1]",
+        "[]",
+        r#"["v1.message.00"]"#,
+        "\"v1.message.00\"",
+        r#"{"message_id":null}"#,
+        r#"{"message_id":1}"#,
+        r#"{}"#,
+        r#"{"message_id":"v1.message.00","extra":1}"#,
+        r#"{"\u0065xtra":1,"message_id":"v1.message.00"}"#,
+        r#"{"message_id":"v1.message.00","message_id":"v1.message.01"}"#,
+        r#"{"message_id":"v1.message.00","\u006dessage_id":"v1.message.01"}"#,
+    ] {
+        reject(raw);
+    }
+    for &(_, marker) in redaction::markers::ALL {
+        reject(&json!({"message_id": marker}).to_string());
+        reject(&json!({"message_id":"v1.message.00", (marker): 1}).to_string());
+    }
+    for id in [
+        "v1.folder.00",
+        "v1.calendar.00",
+        "v1.identity.00",
+        "v1.event.00",
+        "v1.message.",
+        "v1.message.0",
+        "v1.message.0g",
+        "v1.message.AA",
+        "v1.message.00 ",
+        "v2.message.00",
+        "v1.message.000",
+    ] {
+        reject(&json!({"message_id": id}).to_string());
+    }
+    let too_long = format!("v1.message.{}", "00".repeat(1025));
+    reject(&json!({"message_id": too_long}).to_string());
+}
+
+#[test]
+fn mail_get_accepts_the_maximum_id_within_the_raw_byte_limit() {
+    let max = format!(r#"{{"message_id":"v1.message.{}"}}"#, "0a".repeat(1024));
+    let key = ALL
+        .decode_mail_get(MAIL_GET, max.as_bytes())
+        .unwrap()
+        .unwrap();
+    assert_eq!(key.as_bytes().len(), 1024);
+    assert!(key.as_bytes().iter().all(|&byte| byte == 0x0a));
+    let mut padded = max.into_bytes();
+    padded.resize(4096, b' ');
+    assert!(ALL.decode_mail_get(MAIL_GET, &padded).unwrap().is_some());
+    padded.push(b' ');
+    assert_eq!(
+        ALL.decode_mail_get(MAIL_GET, &padded).unwrap_err(),
+        InvalidArguments
+    );
 }
 
 #[test]

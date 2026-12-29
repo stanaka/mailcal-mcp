@@ -1,7 +1,7 @@
 use super::{
     cursor::{Cursors, Query},
     error::ToolError::{self, InvalidArguments},
-    ids::ResourceKind,
+    ids::{ResourceKind, UntrustedKey},
     limits::{Framing, PageSize, MAX_RESULTS},
     registry::Capabilities,
 };
@@ -21,6 +21,12 @@ struct Input {
     page_size: Option<i64>,
     #[serde(default, deserialize_with = "present")]
     cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MailGetInput {
+    message_id: String,
 }
 
 // Only omission selects the default. Explicit null must fail.
@@ -65,6 +71,20 @@ fn valid_shape(token: &str) -> bool {
 impl Capabilities {
     /// None denotes an enabled tool without an input contract.
     pub fn input_schema(self, name: &str) -> Result<Option<Value>, ToolError> {
+        if name == "mail_get" {
+            self.lookup(name).ok_or(ToolError::ToolUnavailable)?;
+            return Ok(Some(json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["message_id"],
+                "properties": {
+                    "message_id": {
+                        "type": "string",
+                        "pattern": r"^v1\.message\.(?:[0-9a-f]{2}){1,1024}$"
+                    }
+                }
+            })));
+        }
         Ok(self.has_list_contract(name)?.then(|| {
             json!({
                 "type": "object",
@@ -142,6 +162,23 @@ impl Capabilities {
             page_size: PageSize::new(input.page_size)?,
             cursor: input.cursor,
         }))
+    }
+
+    pub fn decode_mail_get(
+        self,
+        name: &str,
+        raw: &[u8],
+    ) -> Result<Option<UntrustedKey>, ToolError> {
+        self.lookup(name).ok_or(ToolError::ToolUnavailable)?;
+        if name != "mail_get" {
+            return Ok(None);
+        }
+        if raw.len() > 4096 || !raw.trim_ascii_start().starts_with(b"{") {
+            return Err(InvalidArguments);
+        }
+        let input: MailGetInput = serde_json::from_slice(raw).map_err(|_| InvalidArguments)?;
+        let key = ResourceKind::Message.decode(&input.message_id)?;
+        Ok(Some(key))
     }
 }
 
