@@ -161,7 +161,7 @@ fn valid_shape(token: &str) -> bool {
         })
 }
 
-fn event_schema() -> Value {
+fn event_time_schema() -> Value {
     let interval = |kind: &str, endpoint: Value| {
         json!({
             "type":"object", "additionalProperties":false,
@@ -169,6 +169,15 @@ fn event_schema() -> Value {
             "properties":{"kind":{"const":kind},"start":endpoint,"end":endpoint}
         })
     };
+    json!({
+        "oneOf":[
+            interval("timed",json!({"type":"integer"})),
+            interval("all_day",json!({"type":"string","format":"date","pattern":r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"}))
+        ]
+    })
+}
+
+fn event_schema() -> Value {
     json!({
         "type":"object", "additionalProperties":false,
         "required":["event_id","calendar_id","summary","location","description","time","truncated"],
@@ -178,11 +187,21 @@ fn event_schema() -> Value {
             "summary":{"type":"string","maxLength":MAX_EVENT_TEXT},
             "location":{"type":"string","maxLength":MAX_EVENT_TEXT},
             "description":{"type":"string","maxLength":MAX_DESCRIPTION},
-            "time":{"oneOf":[
-                interval("timed",json!({"type":"integer"})),
-                interval("all_day",json!({"type":"string","format":"date","pattern":r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"}))
-            ]},
+            "time":event_time_schema(),
             "truncated":{"type":"boolean"}
+        }
+    })
+}
+
+fn calendar_search_item_schema() -> Value {
+    json!({
+        "type":"object", "additionalProperties":false,
+        "required":["event_id","calendar_id","summary","time"],
+        "properties":{
+            "event_id":{"type":"string","pattern":EVENT_PATTERN},
+            "calendar_id":{"type":"string","pattern":CALENDAR_PATTERN},
+            "summary":{"type":"string","maxLength":MAX_EVENT_TEXT},
+            "time":event_time_schema()
         }
     })
 }
@@ -385,6 +404,7 @@ impl Capabilities {
                 }
             }),
             None if name == "mail_search" => mail_search_item_schema(),
+            None if name == "calendar_search_events" => calendar_search_item_schema(),
             _ => return Ok(None),
         };
         let schema = json!({
@@ -559,13 +579,7 @@ impl Capabilities {
         check_max_length(content.summary, MAX_EVENT_TEXT)?;
         check_max_length(content.location, MAX_EVENT_TEXT)?;
         check_max_length(content.description, MAX_DESCRIPTION)?;
-        let valid = match content.time {
-            EventTime::Timed { start, end } => start <= end,
-            EventTime::AllDay { start, end } => valid_date(start) && valid_date(end) && start < end,
-        };
-        if !valid {
-            return Err(InvalidArguments);
-        }
+        validate_event_time(&content.time)?;
         bounded_result(EventResult(content), outer_bytes)
     }
 }
@@ -636,6 +650,18 @@ pub struct EventResult<'a>(EventContent<'a>);
 pub enum EventTime<'a> {
     Timed { start: i64, end: i64 },
     AllDay { start: &'a str, end: &'a str },
+}
+
+fn validate_event_time(time: &EventTime<'_>) -> Result<(), ToolError> {
+    let valid = match time {
+        EventTime::Timed { start, end } => start <= end,
+        EventTime::AllDay { start, end } => valid_date(start) && valid_date(end) && start < end,
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(InvalidArguments)
+    }
 }
 
 // Only compare dates lexically after checking the fixed-width Gregorian form.
@@ -709,6 +735,14 @@ pub struct MailSearchItem<'a> {
 }
 
 #[derive(Serialize)]
+pub struct CalendarSearchItem<'a> {
+    pub event_id: &'a str,
+    pub calendar_id: &'a str,
+    pub summary: &'a str,
+    pub time: EventTime<'a>,
+}
+
+#[derive(Serialize)]
 pub struct ListResult<'a, T = ListItem<'a>> {
     items: &'a [T],
     truncated: bool,
@@ -776,6 +810,48 @@ impl Capabilities {
                 }
                 check_max_length(preview, MAX_PREVIEW)?;
             }
+        }
+        build_page(
+            query,
+            cursors,
+            offset,
+            args.page.page_size,
+            candidates,
+            outer_bytes,
+        )
+    }
+
+    /// Validate and page authorized calendar-search candidates.
+    pub fn calendar_search_events_result<'a>(
+        self,
+        query: Query<'_>,
+        cursors: &Cursors,
+        offset: u32,
+        args: &CalendarSearchArguments,
+        candidates: &'a [CalendarSearchItem<'a>],
+        outer_bytes: usize,
+    ) -> Result<ListResult<'a, CalendarSearchItem<'a>>, ToolError> {
+        use ToolError::{LimitExceeded, ToolUnavailable};
+        self.lookup("calendar_search_events")
+            .ok_or(ToolUnavailable)?;
+        if query.operation != "calendar_search_events" {
+            return Err(ToolUnavailable);
+        }
+        if candidates.len() > args.page.page_size.candidate_limit() {
+            return Err(LimitExceeded);
+        }
+        for item in candidates {
+            ResourceKind::Event.decode(item.event_id)?;
+            let calendar = ResourceKind::Calendar.decode(item.calendar_id)?;
+            if args
+                .calendar
+                .as_ref()
+                .is_some_and(|expected| expected != &calendar)
+            {
+                return Err(InvalidArguments);
+            }
+            check_max_length(item.summary, MAX_EVENT_TEXT)?;
+            validate_event_time(&item.time)?;
         }
         build_page(
             query,
