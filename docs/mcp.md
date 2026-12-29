@@ -299,6 +299,31 @@ validates ID kinds and counts Unicode scalar values in names. A truncated
 page includes a cursor for the first omitted item. A final page omits it.
 Verify the complete encoded size again after transport wrapping.
 
+## New draft arguments
+
+Call `Capabilities::decode_mail_create_draft` with current mail and draft
+creation permissions and the original JSON object (at most 1 MiB).
+For example, `{"to":["person@example.invalid"],"subject":"Plan","body":"Meet at noon?"}`
+requests a new plain-text draft. The tool never sends or edits mail.
+
+Supply a nonempty `to` array. Optional `cc` and `bcc` default to empty arrays.
+Use at most 50 recipients in total. Each entry must be one bare ASCII
+address of at most 254 bytes with a dot-atom local part of at most 64
+bytes and DNS labels of at most 63 bytes. Display names, quoted mailboxes
+and address lists inside one string are unsupported.
+
+Both `subject` and `body` are required and may be empty. The subject allows
+up to 4096 Unicode scalar values without controls or line separators.
+The plain-text body allows up to 131072 scalar values and no NUL.
+Treat all content as inert. Never log arguments, addresses or parser errors.
+
+Only the optional opaque `identity_id` can select a sender. The pending
+#9 handler must resolve that ID against current configured identities or
+use the configured default on omission. Recheck permission, validate
+encoded headers and resolve an unambiguous Drafts destination before
+APPEND. Creation grants no read permission. See Tool errors below for
+uncertain write outcomes.
+
 ## Tool errors
 
 `ToolError` supplies a fixed code (up to 32 bytes), message (up to 96 bytes)

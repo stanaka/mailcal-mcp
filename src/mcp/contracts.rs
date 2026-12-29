@@ -110,6 +110,15 @@ pub struct MailSearchArguments {
     pub page: ListArguments,
 }
 
+pub struct DraftArguments {
+    pub identity: Option<UntrustedKey>,
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub bcc: Vec<String>,
+    pub subject: String,
+    pub body: String,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
@@ -150,6 +159,20 @@ struct MailSearchInput {
     page_size: Option<i64>,
     #[serde(default, deserialize_with = "present")]
     cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MailCreateDraftInput {
+    #[serde(default, deserialize_with = "present")]
+    identity_id: Option<String>,
+    to: Vec<String>,
+    #[serde(default)]
+    cc: Vec<String>,
+    #[serde(default)]
+    bcc: Vec<String>,
+    subject: String,
+    body: String,
 }
 
 // Only omission selects the default. Explicit null must fail.
@@ -207,6 +230,12 @@ const MAX_FILENAME: usize = 4096;
 const MAX_MEDIA_TYPE: usize = 255;
 const MAX_SEARCH_TEXT: usize = 256;
 const MAX_PREVIEW: usize = 256;
+const MAX_DRAFT_BYTES: usize = 1_048_576;
+const MAX_DRAFT_RECIPIENTS: usize = 50;
+const MAX_BARE_ADDRESS: usize = 254;
+const DRAFT_ADDRESS_PATTERN: &str = r"^[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$";
+const DRAFT_SUBJECT_PATTERN: &str = r"^[^\u0000-\u001F\u007F-\u009F\u2028\u2029]*$";
+const DRAFT_BODY_PATTERN: &str = r"^[^\u0000]*$";
 const MESSAGE_PATTERN: &str = r"^v1\.message\.(?:[0-9a-f]{2}){1,1024}$";
 const MAX_EVENT_TEXT: usize = 4096;
 const MAX_DESCRIPTION: usize = 131_072;
@@ -514,6 +543,50 @@ fn validate_calendar_selection(
     })
 }
 
+fn draft_address_schema() -> Value {
+    json!({
+        "type": "string",
+        "maxLength": MAX_BARE_ADDRESS,
+        "pattern": DRAFT_ADDRESS_PATTERN
+    })
+}
+
+fn draft_recipients_schema(min_items: usize) -> Value {
+    json!({
+        "type": "array",
+        "minItems": min_items,
+        "maxItems": MAX_DRAFT_RECIPIENTS,
+        "items": draft_address_schema()
+    })
+}
+
+fn mail_create_draft_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["to", "subject", "body"],
+        "properties": {
+            "identity_id": {
+                "type": "string",
+                "pattern": r"^v1\.identity\.(?:[0-9a-f]{2}){1,1024}$"
+            },
+            "to": draft_recipients_schema(1),
+            "cc": draft_recipients_schema(0),
+            "bcc": draft_recipients_schema(0),
+            "subject": {
+                "type": "string",
+                "maxLength": MAX_SUBJECT,
+                "pattern": DRAFT_SUBJECT_PATTERN
+            },
+            "body": {
+                "type": "string",
+                "maxLength": MAX_BODY,
+                "pattern": DRAFT_BODY_PATTERN
+            }
+        }
+    })
+}
+
 fn mail_search_schema() -> Value {
     json!({
         "type": "object",
@@ -593,6 +666,10 @@ impl Capabilities {
         if name == "mail_search" {
             self.lookup(name).ok_or(ToolError::ToolUnavailable)?;
             return Ok(Some(mail_search_schema()));
+        }
+        if name == "mail_create_draft" {
+            self.lookup(name).ok_or(ToolError::ToolUnavailable)?;
+            return Ok(Some(mail_create_draft_schema()));
         }
         Ok(self.has_list_contract(name)?.then(|| {
             json!({
@@ -860,6 +937,56 @@ impl Capabilities {
         }))
     }
 
+    pub fn decode_mail_create_draft(
+        self,
+        name: &str,
+        raw: &[u8],
+    ) -> Result<Option<DraftArguments>, ToolError> {
+        self.lookup(name).ok_or(ToolError::ToolUnavailable)?;
+        if name != "mail_create_draft" {
+            return Ok(None);
+        }
+        if raw.len() > MAX_DRAFT_BYTES || !raw.trim_ascii_start().starts_with(b"{") {
+            return Err(InvalidArguments);
+        }
+        let MailCreateDraftInput {
+            identity_id,
+            to,
+            cc,
+            bcc,
+            subject,
+            body,
+        } = serde_json::from_slice(raw).map_err(|_| InvalidArguments)?;
+        let identity = identity_id
+            .as_deref()
+            .map(|id| ResourceKind::Identity.decode(id))
+            .transpose()?;
+        let recipients = to
+            .len()
+            .checked_add(cc.len())
+            .and_then(|len| len.checked_add(bcc.len()))
+            .ok_or(InvalidArguments)?;
+        if to.is_empty() || recipients > MAX_DRAFT_RECIPIENTS {
+            return Err(InvalidArguments);
+        }
+        for address in to.iter().chain(&cc).chain(&bcc) {
+            if !valid_draft_address(address) {
+                return Err(InvalidArguments);
+            }
+        }
+        if !valid_draft_subject(&subject) || !valid_draft_body(&body) {
+            return Err(InvalidArguments);
+        }
+        Ok(Some(DraftArguments {
+            identity,
+            to,
+            cc,
+            bcc,
+            subject,
+            body,
+        }))
+    }
+
     /// Validate message content and measure its compact JSON representation
     /// without allocating an unbounded serialized copy.
     pub fn mail_get_result<'a>(
@@ -992,6 +1119,50 @@ fn validate_search_text(value: &str) -> Result<(), ToolError> {
         return Err(InvalidArguments);
     }
     Ok(())
+}
+
+fn valid_atext(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_`{|}~".contains(&byte)
+}
+
+fn valid_draft_address(address: &str) -> bool {
+    if address.len() > MAX_BARE_ADDRESS || !address.is_ascii() {
+        return false;
+    }
+    let Some((local, domain)) = address.split_once('@') else {
+        return false;
+    };
+    if !(1..=64).contains(&local.len()) || domain.is_empty() {
+        return false;
+    }
+    if !local
+        .split('.')
+        .all(|segment| !segment.is_empty() && segment.bytes().all(valid_atext))
+    {
+        return false;
+    }
+    domain.split('.').all(|label| {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        let bytes = label.as_bytes();
+        bytes.first().is_some_and(|b| b.is_ascii_alphanumeric())
+            && bytes.last().is_some_and(|b| b.is_ascii_alphanumeric())
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+    })
+}
+
+fn valid_draft_subject(subject: &str) -> bool {
+    subject.chars().count() <= MAX_SUBJECT
+        && !subject
+            .chars()
+            .any(|c| c.is_control() || matches!(c as u32, 0x2028 | 0x2029))
+}
+
+fn valid_draft_body(body: &str) -> bool {
+    body.chars().count() <= MAX_BODY && !body.as_bytes().contains(&0)
 }
 
 fn check_max_length(value: &str, max: usize) -> Result<(), ToolError> {
