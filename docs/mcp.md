@@ -40,6 +40,31 @@ with the current query and authorization even for the first page. Reapply
 folder or calendar policy and time restrictions before counts and pagination,
 then enforce the response limits below. Run `cargo test --locked --test contracts`.
 
+## Mail search arguments
+
+Call `Capabilities::decode_mail_search` with current capabilities and at
+most 8192 original JSON bytes, including whitespace and escapes. All fields
+are optional. An empty object searches Inbox with previews off and the
+usual pagination defaults. To narrow the search, combine filters with AND.
+
+```json
+{"from":"sender@example.invalid","subject":"agenda","unread":true,"page_size":10}
+```
+
+- Supply a single opaque `folder_id` from folder discovery to override Inbox.
+- `from`, `to` and `subject` are literal text filters of 1–256 Unicode scalar
+  values each. ASCII control characters and DEL are invalid. Preserve
+  punctuation as data and encode values safely for the protocol.
+- `unread` selects unread messages when true and read messages when false.
+  Omit it to include both. Set `include_preview` to true to request previews.
+- `page_size` and `cursor` follow the list rules. Unknown, duplicate, null
+  and malformed fields return `InvalidArguments`.
+
+The decoded folder key and cursor grant no access. The #7 handler must
+resolve the folder, recheck current policy including internal receipt time,
+bind the cursor to the effective query and preserve unread flags on every
+page. The search output contract and runtime handler are pending.
+
 ## Message retrieval arguments
 
 Use `Capabilities::decode_mail_get` with current capabilities and the
