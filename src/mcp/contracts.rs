@@ -14,6 +14,29 @@ pub struct ListArguments {
     pub cursor: Option<String>,
 }
 
+impl ListArguments {
+    fn new(size: Option<i64>, cursor: Option<String>) -> Result<Self, ToolError> {
+        if cursor.as_deref().is_some_and(|s| !valid_shape(s)) {
+            return Err(InvalidArguments);
+        }
+        Ok(Self {
+            page_size: PageSize::new(size)?,
+            cursor,
+        })
+    }
+}
+
+pub struct MailSearchArguments {
+    /// None means Inbox. A decoded key still requires authorization.
+    pub folder: Option<UntrustedKey>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub subject: Option<String>,
+    pub unread: Option<bool>,
+    pub include_preview: bool,
+    pub page: ListArguments,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
@@ -27,6 +50,27 @@ struct Input {
 #[serde(deny_unknown_fields)]
 struct MailGetInput {
     message_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MailSearchInput {
+    #[serde(default, deserialize_with = "present")]
+    folder_id: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    from: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    to: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    subject: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    unread: Option<bool>,
+    #[serde(default)]
+    include_preview: bool,
+    #[serde(default, deserialize_with = "present")]
+    page_size: Option<i64>,
+    #[serde(default, deserialize_with = "present")]
+    cursor: Option<String>,
 }
 
 // Only omission selects the default. Explicit null must fail.
@@ -43,7 +87,10 @@ const MAX_BODY: usize = 131_072;
 const MAX_ATTACHMENTS: usize = 100;
 const MAX_FILENAME: usize = 4096;
 const MAX_MEDIA_TYPE: usize = 255;
+const MAX_SEARCH_TEXT: usize = 256;
 const MESSAGE_PATTERN: &str = r"^v1\.message\.(?:[0-9a-f]{2}){1,1024}$";
+const FOLDER_PATTERN: &str = r"^v1\.folder\.(?:[0-9a-f]{2}){1,1024}$";
+const SEARCH_TEXT_PATTERN: &str = r"^[^\u0000-\u001F\u007F]+$";
 
 fn named_item(pattern: &str) -> Value {
     json!({
@@ -55,6 +102,10 @@ fn named_item(pattern: &str) -> Value {
             "name": {"type": "string", "maxLength": MAX_NAME}
         }
     })
+}
+
+fn page_size_schema() -> Value {
+    json!({"type": "integer", "minimum": 1, "maximum": MAX_RESULTS})
 }
 
 fn cursor_schema() -> Value {
@@ -106,6 +157,32 @@ fn mail_get_schema() -> Value {
     })
 }
 
+fn search_text_schema() -> Value {
+    json!({
+        "type": "string",
+        "minLength": 1,
+        "maxLength": MAX_SEARCH_TEXT,
+        "pattern": SEARCH_TEXT_PATTERN
+    })
+}
+
+fn mail_search_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "folder_id": {"type": "string", "pattern": FOLDER_PATTERN},
+            "from": search_text_schema(),
+            "to": search_text_schema(),
+            "subject": search_text_schema(),
+            "unread": {"type": "boolean"},
+            "include_preview": {"type": "boolean"},
+            "page_size": page_size_schema(),
+            "cursor": cursor_schema()
+        }
+    })
+}
+
 impl Capabilities {
     /// None denotes an enabled tool without an input contract.
     pub fn input_schema(self, name: &str) -> Result<Option<Value>, ToolError> {
@@ -123,12 +200,16 @@ impl Capabilities {
                 }
             })));
         }
+        if name == "mail_search" {
+            self.lookup(name).ok_or(ToolError::ToolUnavailable)?;
+            return Ok(Some(mail_search_schema()));
+        }
         Ok(self.has_list_contract(name)?.then(|| {
             json!({
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                    "page_size": {"type": "integer", "minimum": 1, "maximum": MAX_RESULTS},
+                    "page_size": page_size_schema(),
                     "cursor": cursor_schema()
                 }
             })
@@ -152,7 +233,7 @@ impl Capabilities {
             return Ok(Some(mail_get_schema()));
         }
         let item = match self.list_kind(name)? {
-            Some(ResourceKind::Folder) => named_item(r"^v1\.folder\.(?:[0-9a-f]{2}){1,1024}$"),
+            Some(ResourceKind::Folder) => named_item(FOLDER_PATTERN),
             Some(ResourceKind::Calendar) => named_item(r"^v1\.calendar\.(?:[0-9a-f]{2}){1,1024}$"),
             Some(ResourceKind::Identity) => json!({
                 "type": "object",
@@ -197,13 +278,7 @@ impl Capabilities {
             return Err(InvalidArguments);
         }
         let input: Input = serde_json::from_slice(raw).map_err(|_| InvalidArguments)?;
-        if input.cursor.as_deref().is_some_and(|s| !valid_shape(s)) {
-            return Err(InvalidArguments);
-        }
-        Ok(Some(ListArguments {
-            page_size: PageSize::new(input.page_size)?,
-            cursor: input.cursor,
-        }))
+        ListArguments::new(input.page_size, input.cursor).map(Some)
     }
 
     pub fn decode_mail_get(
@@ -221,6 +296,42 @@ impl Capabilities {
         let input: MailGetInput = serde_json::from_slice(raw).map_err(|_| InvalidArguments)?;
         let key = ResourceKind::Message.decode(&input.message_id)?;
         Ok(Some(key))
+    }
+
+    pub fn decode_mail_search(
+        self,
+        name: &str,
+        raw: &[u8],
+    ) -> Result<Option<MailSearchArguments>, ToolError> {
+        self.lookup(name).ok_or(ToolError::ToolUnavailable)?;
+        if name != "mail_search" {
+            return Ok(None);
+        }
+        if raw.len() > 8192 || !raw.trim_ascii_start().starts_with(b"{") {
+            return Err(InvalidArguments);
+        }
+        let input: MailSearchInput = serde_json::from_slice(raw).map_err(|_| InvalidArguments)?;
+        let folder = input
+            .folder_id
+            .as_deref()
+            .map(|id| ResourceKind::Folder.decode(id))
+            .transpose()?;
+        for value in [&input.from, &input.to, &input.subject]
+            .into_iter()
+            .flatten()
+        {
+            validate_search_text(value)?;
+        }
+        let page = ListArguments::new(input.page_size, input.cursor)?;
+        Ok(Some(MailSearchArguments {
+            folder,
+            from: input.from,
+            to: input.to,
+            subject: input.subject,
+            unread: input.unread,
+            include_preview: input.include_preview,
+            page,
+        }))
     }
 
     /// Validate message content and measure its compact JSON representation
@@ -250,6 +361,16 @@ impl Capabilities {
         serde_json::to_writer(&mut writer, &result).map_err(|_| ToolError::LimitExceeded)?;
         Ok(result)
     }
+}
+
+fn validate_search_text(value: &str) -> Result<(), ToolError> {
+    if value.is_empty()
+        || value.chars().count() > MAX_SEARCH_TEXT
+        || value.bytes().any(|b| b.is_ascii_control())
+    {
+        return Err(InvalidArguments);
+    }
+    Ok(())
 }
 
 fn check_max_length(value: &str, max: usize) -> Result<(), ToolError> {
