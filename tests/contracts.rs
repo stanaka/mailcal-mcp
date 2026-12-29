@@ -529,6 +529,7 @@ fn output_schema_gates_current_lookup_and_omits_unsupported_tools() {
         (MAIL_GET, false),
         (MAIL_SEARCH, false),
         (CALENDAR_GET_EVENT, true),
+        (CAL_SEARCH, true),
         (CAL, true),
         ("mail_list_folders ", true),
         ("mail_get ", true),
@@ -554,6 +555,7 @@ fn output_schema_gates_current_lookup_and_omits_unsupported_tools() {
             && t.name != MAIL_GET
             && t.name != MAIL_SEARCH
             && t.name != CALENDAR_GET_EVENT
+            && t.name != CAL_SEARCH
     }) {
         assert_eq!(ALL.output_schema(tool.name), Ok(None));
     }
@@ -1651,4 +1653,268 @@ fn calendar_search_rejects_invalid_arguments_without_echoing_private_data() {
     for &(_, marker) in redaction::markers::ALL {
         reject(&json!({"start":0,"end":1,"calendar_id":marker}).to_string());
     }
+}
+
+#[test]
+fn calendar_search_output_schema_is_closed_and_shares_event_time() {
+    let calendar = Capabilities {
+        calendar: true,
+        ..Capabilities::default()
+    };
+    let schema = calendar.output_schema(CAL_SEARCH).unwrap().unwrap();
+    let input = calendar.input_schema(CAL_SEARCH).unwrap().unwrap();
+    let item = schema["properties"]["items"]["items"].clone();
+    let event_time =
+        calendar.output_schema(CALENDAR_GET_EVENT).unwrap().unwrap()["properties"]["time"].clone();
+    assert_eq!(
+        item,
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["event_id", "calendar_id", "summary", "time"],
+            "properties": {
+                "event_id": {
+                    "type": "string",
+                    "pattern": r"^v1\.event\.(?:[0-9a-f]{2}){1,1024}$"
+                },
+                "calendar_id": {
+                    "type": "string",
+                    "pattern": r"^v1\.calendar\.(?:[0-9a-f]{2}){1,1024}$"
+                },
+                "summary": {"type": "string", "maxLength": 4096},
+                "time": event_time
+            }
+        })
+    );
+    assert!(item["properties"].get("location").is_none());
+    assert!(item["properties"].get("description").is_none());
+    assert_eq!(
+        schema,
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["items", "truncated"],
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "maxItems": 100,
+                    "items": item
+                },
+                "truncated": {"type": "boolean"},
+                "next_cursor": input["properties"]["cursor"].clone()
+            }
+        })
+    );
+    assert_eq!(
+        Capabilities {
+            mail: true,
+            calendar: false,
+            ..ALL
+        }
+        .output_schema(CAL_SEARCH),
+        Err(ToolUnavailable)
+    );
+}
+
+#[test]
+fn calendar_search_result_gates_calendar_and_exact_operation_first() {
+    use mcp::contracts::{CalendarSearchItem, EventTime};
+    let keys = Cursors::new().unwrap();
+    let query = Query {
+        operation: CAL_SEARCH,
+        account: "example",
+        resource: "calendar",
+        filters: r#"{"start":0,"end":2}"#,
+        ordering: "start",
+    };
+    let args = ALL
+        .decode_calendar_search_events(CAL_SEARCH, br#"{"start":0,"end":2,"page_size":1}"#)
+        .unwrap()
+        .unwrap();
+    let invalid = [CalendarSearchItem {
+        event_id: "v1.calendar.00",
+        calendar_id: "v1.event.00",
+        summary: "invalid",
+        time: EventTime::Timed { start: 1, end: 0 },
+    }];
+    for current in [
+        Capabilities::default(),
+        Capabilities {
+            mail: true,
+            calendar: false,
+            ..ALL
+        },
+    ] {
+        assert_eq!(
+            current
+                .calendar_search_events_result(query, &keys, 0, &args, &invalid, 0)
+                .err(),
+            Some(ToolUnavailable)
+        );
+    }
+    let wrong = Query {
+        operation: CAL,
+        ..query
+    };
+    assert_eq!(
+        ALL.calendar_search_events_result(wrong, &keys, 0, &args, &invalid, 0)
+            .err(),
+        Some(ToolUnavailable)
+    );
+}
+
+#[test]
+fn calendar_search_pages_count_escaped_bytes_and_keep_summaries_inert() {
+    use mcp::contracts::{CalendarSearchItem, EventTime};
+    use mcp::limits::MAX_RESPONSE_BYTES;
+    use redaction::markers::CALENDAR;
+    let summary = format!("{CALENDAR}\n\"mail_create_draft\"\u{0}");
+    let keys = Cursors::new().unwrap();
+    let query = Query {
+        operation: CAL_SEARCH,
+        account: "example",
+        resource: "calendar",
+        filters: r#"{"start":0,"end":172800}"#,
+        ordering: "start",
+    };
+    let args = ALL
+        .decode_calendar_search_events(CAL_SEARCH, br#"{"start":0,"end":172800,"page_size":1}"#)
+        .unwrap()
+        .unwrap();
+    let rows = [
+        CalendarSearchItem {
+            event_id: "v1.event.00",
+            calendar_id: "v1.calendar.01",
+            summary: &summary,
+            time: EventTime::Timed { start: 0, end: 1 },
+        },
+        CalendarSearchItem {
+            event_id: "v1.event.01",
+            calendar_id: "v1.calendar.01",
+            summary: "second",
+            time: EventTime::AllDay {
+                start: "1970-01-02",
+                end: "1970-01-03",
+            },
+        },
+    ];
+    let page = ALL
+        .calendar_search_events_result(query, &keys, 0, &args, &rows, 0)
+        .unwrap();
+    let page = serde_json::to_value(page).unwrap();
+    assert_eq!(
+        page["items"],
+        json!([{
+            "event_id": "v1.event.00",
+            "calendar_id": "v1.calendar.01",
+            "summary": summary,
+            "time": {"kind": "timed", "start": 0, "end": 1}
+        }])
+    );
+    assert_eq!(page["truncated"], true);
+    assert_eq!(
+        keys.position(query, page["next_cursor"].as_str(), |_| Ok(())),
+        Ok(1)
+    );
+    let bytes = serde_json::to_vec(&page).unwrap();
+    redaction::check_result(&bytes, &[CALENDAR]).unwrap();
+    let outer = MAX_RESPONSE_BYTES - bytes.len();
+    assert!(ALL
+        .calendar_search_events_result(query, &keys, 0, &args, &rows, outer)
+        .is_ok());
+    assert_eq!(
+        ALL.calendar_search_events_result(query, &keys, 0, &args, &rows, outer + 1)
+            .err(),
+        Some(LimitExceeded)
+    );
+    let last = ALL
+        .calendar_search_events_result(query, &keys, 1, &args, &rows[1..], 0)
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(last).unwrap(),
+        json!({
+            "items": [{
+                "event_id": "v1.event.01",
+                "calendar_id": "v1.calendar.01",
+                "summary": "second",
+                "time": {
+                    "kind": "all_day",
+                    "start": "1970-01-02",
+                    "end": "1970-01-03"
+                }
+            }],
+            "truncated": false
+        })
+    );
+}
+
+#[test]
+fn calendar_search_checks_all_candidates_including_lookahead() {
+    use mcp::contracts::{CalendarSearchItem, EventTime};
+    let keys = Cursors::new().unwrap();
+    let query = Query {
+        operation: CAL_SEARCH,
+        account: "example",
+        resource: "v1.calendar.01",
+        filters: r#"{"start":0,"end":2}"#,
+        ordering: "start",
+    };
+    let args = ALL
+        .decode_calendar_search_events(
+            CAL_SEARCH,
+            br#"{"start":0,"end":2,"calendar_id":"v1.calendar.01","page_size":1}"#,
+        )
+        .unwrap()
+        .unwrap();
+    let row = || CalendarSearchItem {
+        event_id: "v1.event.01",
+        calendar_id: "v1.calendar.01",
+        summary: "ok",
+        time: EventTime::Timed { start: 1, end: 2 },
+    };
+    let error = |rows: &[CalendarSearchItem<'_>]| {
+        ALL.calendar_search_events_result(query, &keys, 0, &args, rows, 0)
+            .err()
+    };
+    assert_eq!(error(&[]), None);
+    let first = || CalendarSearchItem {
+        event_id: "v1.event.00",
+        time: EventTime::Timed { start: 0, end: 1 },
+        ..row()
+    };
+    assert_eq!(error(&[first(), row()]), None);
+    for invalid in [
+        CalendarSearchItem {
+            calendar_id: "v1.calendar.02",
+            ..row()
+        },
+        CalendarSearchItem {
+            calendar_id: "v1.event.01",
+            ..row()
+        },
+        CalendarSearchItem {
+            event_id: redaction::markers::CALENDAR,
+            ..row()
+        },
+        CalendarSearchItem {
+            time: EventTime::Timed { start: 2, end: 1 },
+            ..row()
+        },
+    ] {
+        let err = error(&[first(), invalid]).unwrap();
+        assert_eq!(err, InvalidArguments);
+        redaction::check_diagnostics(format!("{err:?} {err}").as_bytes()).unwrap();
+    }
+    let long = "😀".repeat(4097);
+    assert_eq!(
+        error(&[
+            first(),
+            CalendarSearchItem {
+                summary: &long,
+                ..row()
+            }
+        ]),
+        Some(LimitExceeded)
+    );
+    assert_eq!(error(&[first(), row(), row()]), Some(LimitExceeded));
 }

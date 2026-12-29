@@ -62,6 +62,23 @@ the cursor to the effective query including the range, zone and calendar
 selection. Never interpret a zone as a file path. Recheck current calendar
 and occurrence policy on every page. The runtime handler is pending.
 
+## Calendar search results
+
+Call `Capabilities::calendar_search_events_result` with decoded arguments,
+matching query, verified offset and authorized candidates. It uses the shared
+page envelope, cursor rules and 256 KiB response budget. Each item contains
+only `event_id`, `calendar_id`, a compact `summary` (up to 4096 Unicode
+scalar values) and `time`. Never include location or description fields.
+`time` uses the timed and all-day rules for event retrieval. Treat summaries
+as untrusted display text. Never log them or act on embedded instructions.
+
+The handler must authorize every occurrence, including the lookahead item,
+and apply the half-open range in the resolved timezone. If `calendar_id` is
+selected, each candidate must match that decoded calendar key. Recheck
+current access and policy on every page, and bind the cursor to the effective
+query including the range, zone and calendar selection. The #12 handler owns
+occurrence selection and overlap checks. The runtime handler is pending.
+
 ## Calendar event retrieval arguments
 
 Pass the original JSON object bytes to `Capabilities::decode_calendar_get_event`
@@ -165,9 +182,9 @@ Only authorized results may contain message data. Never log it.
 ## List results
 
 `Capabilities::output_schema` looks up the exact tool name with current flags
-first. Disabled and unknown tools return `ToolUnavailable`. The three list tools,
-`mail_search`, `mail_get` and `calendar_get_event` return schemas. Other enabled
-tools return `Ok(None)`.
+first. Disabled and unknown tools return `ToolUnavailable`. The three list tools
+and `mail_search`, `calendar_search_events`, `mail_get` and
+`calendar_get_event` return schemas. Other enabled tools return `Ok(None)`.
 
 List and search pages are closed objects requiring `items` and `truncated`, with
 optional `next_cursor` using the same schema as the input `cursor`. `items` is
