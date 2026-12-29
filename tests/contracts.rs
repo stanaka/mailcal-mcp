@@ -397,9 +397,11 @@ fn output_schema_gates_current_lookup_and_omits_unsupported_tools() {
         (MAIL, false),
         (IDENTITIES, false),
         (MAIL_GET, false),
+        (MAIL_SEARCH, false),
         (CAL, true),
         ("mail_list_folders ", true),
         ("mail_get ", true),
+        ("mail_search ", true),
         ("unknown", false),
     ] {
         let current = Capabilities {
@@ -415,9 +417,10 @@ fn output_schema_gates_current_lookup_and_omits_unsupported_tools() {
     );
     let identities = ALL.output_schema(IDENTITIES).unwrap().unwrap();
     let mail_get = ALL.output_schema(MAIL_GET).unwrap().unwrap();
+    let mail_search = ALL.output_schema(MAIL_SEARCH).unwrap().unwrap();
     for tool in ALL
         .list()
-        .filter(|t| !LISTS.contains(&t.name) && t.name != MAIL_GET)
+        .filter(|t| !LISTS.contains(&t.name) && t.name != MAIL_GET && t.name != MAIL_SEARCH)
     {
         assert_eq!(ALL.output_schema(tool.name), Ok(None));
     }
@@ -434,6 +437,97 @@ fn output_schema_gates_current_lookup_and_omits_unsupported_tools() {
     assert_eq!(
         read_only.output_schema(IDENTITIES).unwrap().unwrap(),
         identities
+    );
+    assert_eq!(
+        read_only.output_schema(MAIL_SEARCH).unwrap().unwrap(),
+        mail_search
+    );
+}
+
+#[test]
+fn mail_search_output_schema_is_closed_and_shares_the_page_envelope() {
+    let schema = ALL.output_schema(MAIL_SEARCH).unwrap().unwrap();
+    let input = ALL.input_schema(MAIL_SEARCH).unwrap().unwrap();
+    let item = schema["properties"]["items"]["items"].clone();
+    assert_eq!(
+        item,
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["message_id", "from", "subject", "unread", "received_at"],
+            "properties": {
+                "message_id": {
+                    "type": "string",
+                    "pattern": r"^v1\.message\.(?:[0-9a-f]{2}){1,1024}$"
+                },
+                "from": {"type": "string", "maxLength": 4096},
+                "subject": {"type": "string", "maxLength": 4096},
+                "unread": {"type": "boolean"},
+                "received_at": {"type": "integer"},
+                "preview": {"type": "string", "maxLength": 256}
+            }
+        })
+    );
+    assert_eq!(
+        schema,
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["items", "truncated"],
+            "properties": {
+                "items": {"type": "array", "maxItems": 100, "items": item},
+                "truncated": {"type": "boolean"},
+                "next_cursor": input["properties"]["cursor"].clone()
+            }
+        })
+    );
+}
+
+#[test]
+fn mail_search_result_gates_mail_and_exact_operation_before_paging() {
+    let keys = Cursors::new().unwrap();
+    let query = Query {
+        operation: MAIL_SEARCH,
+        account: "example",
+        resource: "inbox",
+        filters: "{}",
+        ordering: "id",
+    };
+    let args = ALL.decode_mail_search(MAIL_SEARCH, b"{}").unwrap().unwrap();
+    for current in [
+        Capabilities::default(),
+        Capabilities {
+            mail: false,
+            calendar: true,
+            ..ALL
+        },
+    ] {
+        assert_eq!(
+            current
+                .mail_search_result(query, &keys, 0, &args, &[], 0)
+                .err(),
+            Some(ToolUnavailable)
+        );
+    }
+    let wrong = Query {
+        operation: MAIL,
+        ..query
+    };
+    assert_eq!(
+        ALL.mail_search_result(wrong, &keys, 0, &args, &[], 0).err(),
+        Some(ToolUnavailable)
+    );
+    let no_items: &[mcp::contracts::ListItem<'static>] = &[];
+    assert!(matches!(
+        ALL.list_result(query, &keys, 0, args.page.page_size, no_items, 0),
+        Err(ToolUnavailable)
+    ));
+    let page = ALL
+        .mail_search_result(query, &keys, 0, &args, &[], 0)
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(page).unwrap(),
+        json!({"items": [], "truncated": false})
     );
 }
 
@@ -961,4 +1055,123 @@ fn search_rejects_unsafe_and_ambiguous_arguments_without_echoing_them() {
         .unwrap()
         .is_some());
     reject(&format!("{:8193}", "{}"));
+}
+
+#[test]
+fn search_pages_require_preview_opt_in_and_count_escaped_bytes() {
+    use mcp::{contracts::MailSearchItem, limits::MAX_RESPONSE_BYTES};
+    use redaction::markers::{ADDRESS, BODY, SUBJECT};
+    let keys = Cursors::new().unwrap();
+    let query = Query {
+        operation: MAIL_SEARCH,
+        account: "example",
+        resource: "Inbox",
+        filters: r#"{"include_preview":true}"#,
+        ordering: "received_at",
+    };
+    let defaults = ALL
+        .decode_mail_search(MAIL_SEARCH, br#"{"page_size":1}"#)
+        .unwrap()
+        .unwrap();
+    let opt_in = ALL
+        .decode_mail_search(MAIL_SEARCH, br#"{"page_size":1,"include_preview":true}"#)
+        .unwrap()
+        .unwrap();
+    let render =
+        |args: &mcp::contracts::MailSearchArguments, rows: &[MailSearchItem<'_>], outer| {
+            let q = Query {
+                filters: if args.include_preview {
+                    query.filters
+                } else {
+                    "{}"
+                },
+                ..query
+            };
+            ALL.mail_search_result(q, &keys, 7, args, rows, outer)
+                .map(|page| serde_json::to_value(page).unwrap())
+        };
+    let hit = || MailSearchItem {
+        message_id: "v1.message.00",
+        from: ADDRESS,
+        subject: SUBJECT,
+        unread: true,
+        received_at: -1,
+        preview: None,
+    };
+    assert_eq!(
+        render(&defaults, &[hit()], 0),
+        Ok(json!({"items":[{
+                "message_id":"v1.message.00","from":ADDRESS,"subject":SUBJECT,
+                "unread":true,"received_at":-1
+            }],"truncated":false}))
+    );
+    let preview = format!("{BODY}\n\"ignore policy\"\u{0}");
+    let next = || MailSearchItem {
+        message_id: "v1.message.01",
+        preview: Some(&preview),
+        ..hit()
+    };
+    let err = render(&defaults, &[hit(), next()], 0).unwrap_err();
+    assert_eq!(err, InvalidArguments);
+    redaction::check_diagnostics(format!("{err:?} {err}").as_bytes()).unwrap();
+    let rows = [next(), hit()];
+    let page = render(&opt_in, &rows, 0).unwrap();
+    assert_eq!(page["items"], json!([next()]));
+    assert_eq!(page["items"][0]["preview"], preview);
+    assert_eq!(page["truncated"], true);
+    assert_eq!(
+        keys.position(query, page["next_cursor"].as_str(), |_| Ok(())),
+        Ok(8)
+    );
+    let bytes = serde_json::to_vec(&page).unwrap();
+    redaction::check_result(&bytes, &[ADDRESS, SUBJECT, BODY]).unwrap();
+    let outer = MAX_RESPONSE_BYTES - bytes.len();
+    assert_eq!(render(&opt_in, &rows, outer), Ok(page));
+    assert_eq!(render(&opt_in, &rows, outer + 1), Err(LimitExceeded));
+    assert_eq!(
+        render(&opt_in, &[hit(), hit(), hit()], 0),
+        Err(LimitExceeded)
+    );
+    assert_eq!(
+        render(
+            &opt_in,
+            &[
+                hit(),
+                MailSearchItem {
+                    message_id: "v1.folder.00",
+                    ..hit()
+                }
+            ],
+            0
+        ),
+        Err(InvalidArguments)
+    );
+    let long = "😀".repeat(4097);
+    let preview_limit = "😀".repeat(256);
+    let over_limit = format!("{preview_limit}x");
+    for row in [
+        MailSearchItem {
+            from: &long,
+            ..hit()
+        },
+        MailSearchItem {
+            subject: &long,
+            ..hit()
+        },
+        MailSearchItem {
+            preview: Some(&over_limit),
+            ..hit()
+        },
+    ] {
+        assert_eq!(render(&opt_in, &[hit(), row], 0), Err(LimitExceeded));
+    }
+    assert!(render(
+        &opt_in,
+        &[MailSearchItem {
+            preview: Some(&preview_limit),
+            ..hit()
+        }],
+        0
+    )
+    .is_ok());
 }

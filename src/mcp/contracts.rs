@@ -88,6 +88,7 @@ const MAX_ATTACHMENTS: usize = 100;
 const MAX_FILENAME: usize = 4096;
 const MAX_MEDIA_TYPE: usize = 255;
 const MAX_SEARCH_TEXT: usize = 256;
+const MAX_PREVIEW: usize = 256;
 const MESSAGE_PATTERN: &str = r"^v1\.message\.(?:[0-9a-f]{2}){1,1024}$";
 const FOLDER_PATTERN: &str = r"^v1\.folder\.(?:[0-9a-f]{2}){1,1024}$";
 const SEARCH_TEXT_PATTERN: &str = r"^[^\u0000-\u001F\u007F]+$";
@@ -183,6 +184,22 @@ fn mail_search_schema() -> Value {
     })
 }
 
+fn mail_search_item_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["message_id", "from", "subject", "unread", "received_at"],
+        "properties": {
+            "message_id": {"type": "string", "pattern": MESSAGE_PATTERN},
+            "from": {"type": "string", "maxLength": MAX_FROM},
+            "subject": {"type": "string", "maxLength": MAX_SUBJECT},
+            "unread": {"type": "boolean"},
+            "received_at": {"type": "integer"},
+            "preview": {"type": "string", "maxLength": MAX_PREVIEW}
+        }
+    })
+}
+
 impl Capabilities {
     /// None denotes an enabled tool without an input contract.
     pub fn input_schema(self, name: &str) -> Result<Option<Value>, ToolError> {
@@ -250,6 +267,7 @@ impl Capabilities {
                     "is_default": {"type": "boolean"}
                 }
             }),
+            None if name == "mail_search" => mail_search_item_schema(),
             _ => return Ok(None),
         };
         let schema = json!({
@@ -432,6 +450,17 @@ pub struct IdentityItem<'a> {
 }
 
 #[derive(Serialize)]
+pub struct MailSearchItem<'a> {
+    pub message_id: &'a str,
+    pub from: &'a str,
+    pub subject: &'a str,
+    pub unread: bool,
+    pub received_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<&'a str>,
+}
+
+#[derive(Serialize)]
 pub struct ListResult<'a, T = ListItem<'a>> {
     items: &'a [T],
     truncated: bool,
@@ -469,6 +498,45 @@ impl Capabilities {
         }
 
         build_page(query, cursors, offset, size, candidates, outer_bytes)
+    }
+
+    /// Validate and page authorized mail-search candidates.
+    pub fn mail_search_result<'a>(
+        self,
+        query: Query<'_>,
+        cursors: &Cursors,
+        offset: u32,
+        args: &MailSearchArguments,
+        candidates: &'a [MailSearchItem<'a>],
+        outer_bytes: usize,
+    ) -> Result<ListResult<'a, MailSearchItem<'a>>, ToolError> {
+        use ToolError::{LimitExceeded, ToolUnavailable};
+        self.lookup("mail_search").ok_or(ToolUnavailable)?;
+        if query.operation != "mail_search" {
+            return Err(ToolUnavailable);
+        }
+        if candidates.len() > args.page.page_size.candidate_limit() {
+            return Err(LimitExceeded);
+        }
+        for item in candidates {
+            ResourceKind::Message.decode(item.message_id)?;
+            check_max_length(item.from, MAX_FROM)?;
+            check_max_length(item.subject, MAX_SUBJECT)?;
+            if let Some(preview) = item.preview {
+                if !args.include_preview {
+                    return Err(InvalidArguments);
+                }
+                check_max_length(preview, MAX_PREVIEW)?;
+            }
+        }
+        build_page(
+            query,
+            cursors,
+            offset,
+            args.page.page_size,
+            candidates,
+            outer_bytes,
+        )
     }
 
     /// Only accept authorized configured identities in stable query order.
