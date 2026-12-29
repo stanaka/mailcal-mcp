@@ -532,7 +532,7 @@ fn malformed_arguments_are_rejected_without_echoing_input() {
 }
 
 #[test]
-fn output_schema_gates_current_lookup_and_omits_unsupported_tools() {
+fn output_schema_gates_current_lookup_and_covers_all_tools() {
     for (name, mail) in [
         (MAIL, false),
         (IDENTITIES, false),
@@ -562,16 +562,8 @@ fn output_schema_gates_current_lookup_and_omits_unsupported_tools() {
     let identities = ALL.output_schema(IDENTITIES).unwrap().unwrap();
     let mail_get = ALL.output_schema(MAIL_GET).unwrap().unwrap();
     let mail_search = ALL.output_schema(MAIL_SEARCH).unwrap().unwrap();
-    for tool in ALL.list().filter(|t| {
-        !LISTS.contains(&t.name)
-            && t.name != MAIL_GET
-            && t.name != MAIL_SEARCH
-            && t.name != CALENDAR_GET_EVENT
-            && t.name != CAL_SEARCH
-            && t.name != CAL_FREE_BUSY
-            && t.name != SLOTS
-    }) {
-        assert_eq!(ALL.output_schema(tool.name), Ok(None));
+    for tool in ALL.list() {
+        assert!(ALL.output_schema(tool.name).unwrap().is_some());
     }
     let read_only = Capabilities {
         mail: true,
@@ -2865,4 +2857,58 @@ fn draft_accepts_exact_mailbox_and_unicode_boundaries() {
         reject_draft(&bad.to_string());
     }
     reject_draft(&format!("{}x", new_draft()));
+}
+
+#[test]
+fn draft_results_reserve_space_before_any_write_and_hide_metadata() {
+    use mcp::{contracts::DraftOutcome::*, error::RetryGuidance, limits::MAX_RESPONSE_BYTES};
+    let success = br#"{"saved":true}"#;
+    let outer = MAX_RESPONSE_BYTES - success.len();
+    for name in [
+        DRAFT,
+        "mail_create_reply_draft",
+        "mail_create_forward_draft",
+    ] {
+        for caps in [
+            Capabilities { mail: false, ..ALL },
+            Capabilities {
+                draft_creation: false,
+                ..ALL
+            },
+        ] {
+            assert_eq!(caps.output_schema(name), Err(ToolUnavailable));
+            assert_eq!(
+                caps.prepare_draft_result(name, usize::MAX).err(),
+                Some(ToolUnavailable)
+            );
+        }
+        assert_eq!(
+            ALL.output_schema(name).unwrap().unwrap(),
+            json!({
+                "type":"object","additionalProperties":false,"required":["saved"],
+                "properties":{"saved":{"type":"boolean","const":true}}
+            })
+        );
+        for size in [outer + 1, usize::MAX] {
+            assert_eq!(
+                ALL.prepare_draft_result(name, size).err(),
+                Some(LimitExceeded)
+            );
+        }
+        let prepare = || ALL.prepare_draft_result(name, outer).unwrap();
+        let result = prepare().resolve(Confirmed).unwrap();
+        assert_eq!(serde_json::to_vec(&result).unwrap(), success);
+        let rejected = prepare().resolve(Rejected).err().unwrap();
+        assert_eq!(rejected, DraftRejected);
+        assert_eq!(rejected.retry(), RetryGuidance::DoNotRetry);
+        let unknown = prepare().resolve(Unknown).err().unwrap();
+        assert_eq!(unknown, DraftStatusUnknown);
+        assert_eq!(unknown.retry(), RetryGuidance::CheckDraftsFirst);
+    }
+    for name in [MAIL_GET, CAL, "mail_create_draft ", "unknown"] {
+        assert_eq!(
+            ALL.prepare_draft_result(name, 0).err(),
+            Some(ToolUnavailable)
+        );
+    }
 }

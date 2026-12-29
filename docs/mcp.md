@@ -324,6 +324,21 @@ encoded headers and resolve an unambiguous Drafts destination before
 APPEND. Creation grants no read permission. See Tool errors below for
 uncertain write outcomes.
 
+## Draft results
+
+All three draft tools return only `{"saved":true}` after confirmed APPEND,
+even if the server supplies no UID. Responses reveal no mailbox names,
+counts, message identifiers or content.
+
+Call `Capabilities::prepare_draft_result` with the exact tool name and
+reserved envelope bytes **before APPEND**. If permission or space is
+missing, stop before writing. The prepared value reserves response space
+only. The handler still checks current access, sender, headers and
+destination. After one write attempt consume it with `resolve` and the
+actual `DraftOutcome`. Only definitive rejection is `Rejected`. If APPEND
+may have succeeded without confirmation, use `Unknown` and never retry
+automatically. See Tool errors below. The runtime handlers are pending.
+
 ## Tool errors
 
 `ToolError` supplies a fixed code (up to 32 bytes), message (up to 96 bytes)
