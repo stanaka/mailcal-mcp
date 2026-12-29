@@ -54,6 +54,12 @@ struct MailGetInput {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct CalendarGetEventInput {
+    event_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct MailSearchInput {
     #[serde(default, deserialize_with = "present")]
     folder_id: Option<String>,
@@ -90,6 +96,7 @@ const MAX_MEDIA_TYPE: usize = 255;
 const MAX_SEARCH_TEXT: usize = 256;
 const MAX_PREVIEW: usize = 256;
 const MESSAGE_PATTERN: &str = r"^v1\.message\.(?:[0-9a-f]{2}){1,1024}$";
+const EVENT_PATTERN: &str = r"^v1\.event\.(?:[0-9a-f]{2}){1,1024}$";
 const FOLDER_PATTERN: &str = r"^v1\.folder\.(?:[0-9a-f]{2}){1,1024}$";
 const SEARCH_TEXT_PATTERN: &str = r"^[^\u0000-\u001F\u007F]+$";
 
@@ -217,6 +224,20 @@ impl Capabilities {
                 }
             })));
         }
+        if name == "calendar_get_event" {
+            self.lookup(name).ok_or(ToolError::ToolUnavailable)?;
+            return Ok(Some(json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["event_id"],
+                "properties": {
+                    "event_id": {
+                        "type": "string",
+                        "pattern": EVENT_PATTERN
+                    }
+                }
+            })));
+        }
         if name == "mail_search" {
             self.lookup(name).ok_or(ToolError::ToolUnavailable)?;
             return Ok(Some(mail_search_schema()));
@@ -313,6 +334,24 @@ impl Capabilities {
         }
         let input: MailGetInput = serde_json::from_slice(raw).map_err(|_| InvalidArguments)?;
         let key = ResourceKind::Message.decode(&input.message_id)?;
+        Ok(Some(key))
+    }
+
+    pub fn decode_calendar_get_event(
+        self,
+        name: &str,
+        raw: &[u8],
+    ) -> Result<Option<UntrustedKey>, ToolError> {
+        self.lookup(name).ok_or(ToolError::ToolUnavailable)?;
+        if name != "calendar_get_event" {
+            return Ok(None);
+        }
+        if raw.len() > 4096 || !raw.trim_ascii_start().starts_with(b"{") {
+            return Err(InvalidArguments);
+        }
+        let input: CalendarGetEventInput =
+            serde_json::from_slice(raw).map_err(|_| InvalidArguments)?;
+        let key = ResourceKind::Event.decode(&input.event_id)?;
         Ok(Some(key))
     }
 
