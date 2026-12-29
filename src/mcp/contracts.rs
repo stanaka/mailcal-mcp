@@ -437,13 +437,13 @@ fn calendar_find_slots_schema() -> Value {
     )
 }
 
-fn calendar_free_busy_output_schema() -> Value {
+fn availability_output_schema(property: &str) -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["busy"],
+        "required": [property],
         "properties": {
-            "busy": {
+            (property): {
                 "type": "array",
                 "maxItems": MAX_RESULTS,
                 "items": {
@@ -628,7 +628,11 @@ impl Capabilities {
         }
         if name == "calendar_free_busy" {
             self.lookup(name).ok_or(ToolError::ToolUnavailable)?;
-            return Ok(Some(calendar_free_busy_output_schema()));
+            return Ok(Some(availability_output_schema("busy")));
+        }
+        if name == "calendar_find_slots" {
+            self.lookup(name).ok_or(ToolError::ToolUnavailable)?;
+            return Ok(Some(availability_output_schema("slots")));
         }
         let item = match self.list_kind(name)? {
             Some(ResourceKind::Folder) => named_item(FOLDER_PATTERN),
@@ -925,6 +929,50 @@ impl Capabilities {
         }
         bounded_result(CalendarFreeBusyResult { busy: intervals }, outer_bytes)
     }
+
+    /// Validate and budget authorized scheduling alternatives.
+    /// The handler must first enforce working hours, start intervals and buffers.
+    pub fn calendar_find_slots_result<'a>(
+        self,
+        args: &CalendarFindSlotsArguments,
+        coverage: SlotCoverage<'a>,
+        outer_bytes: usize,
+    ) -> Result<CalendarFindSlotsResult<'a>, ToolError> {
+        self.lookup("calendar_find_slots")
+            .ok_or(ToolError::ToolUnavailable)?;
+        validate_calendar_time(
+            args.range.start,
+            args.range.end,
+            args.range.timezone.as_deref(),
+        )?;
+        if !(1..=1440).contains(&args.duration_minutes) {
+            return Err(InvalidArguments);
+        }
+        let duration_seconds = args
+            .duration_minutes
+            .checked_mul(60)
+            .ok_or(InvalidArguments)?;
+        let slots = match coverage {
+            SlotCoverage::Complete(slots) => slots,
+            SlotCoverage::Incomplete => return Err(ToolError::ResourceUnavailable),
+        };
+        if slots.len() > MAX_RESULTS {
+            return Err(ToolError::LimitExceeded);
+        }
+        let mut previous_start = None;
+        for slot in slots {
+            let elapsed = slot.end.checked_sub(slot.start).ok_or(InvalidArguments)?;
+            if slot.start < args.range.start
+                || slot.end > args.range.end
+                || elapsed != duration_seconds
+                || previous_start.is_some_and(|start| slot.start <= start)
+            {
+                return Err(InvalidArguments);
+            }
+            previous_start = Some(slot.start);
+        }
+        bounded_result(CalendarFindSlotsResult { slots }, outer_bytes)
+    }
 }
 
 fn bounded_result<T: Serialize>(result: T, outer_bytes: usize) -> Result<T, ToolError> {
@@ -1001,6 +1049,22 @@ pub struct CalendarFreeBusyResult<'a> {
 
 pub enum BusyCoverage<'a> {
     Complete(&'a [BusyInterval]),
+    Incomplete,
+}
+
+#[derive(Serialize)]
+pub struct SlotInterval {
+    pub start: i64,
+    pub end: i64,
+}
+
+#[derive(Serialize)]
+pub struct CalendarFindSlotsResult<'a> {
+    slots: &'a [SlotInterval],
+}
+
+pub enum SlotCoverage<'a> {
+    Complete(&'a [SlotInterval]),
     Incomplete,
 }
 

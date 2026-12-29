@@ -535,6 +535,7 @@ fn output_schema_gates_current_lookup_and_omits_unsupported_tools() {
         (CALENDAR_GET_EVENT, true),
         (CAL_SEARCH, true),
         (CAL_FREE_BUSY, true),
+        (SLOTS, true),
         (CAL, true),
         ("mail_list_folders ", true),
         ("mail_get ", true),
@@ -562,6 +563,7 @@ fn output_schema_gates_current_lookup_and_omits_unsupported_tools() {
             && t.name != CALENDAR_GET_EVENT
             && t.name != CAL_SEARCH
             && t.name != CAL_FREE_BUSY
+            && t.name != SLOTS
     }) {
         assert_eq!(ALL.output_schema(tool.name), Ok(None));
     }
@@ -2550,4 +2552,147 @@ fn slots_require_strict_objects_and_bounded_constraints() {
             reject_slot(&req.to_string());
         }
     }
+}
+
+#[test]
+fn slot_output_is_closed_unpaged_and_calendar_only() {
+    let calendar = Capabilities {
+        calendar: true,
+        ..Capabilities::default()
+    };
+    let schema = calendar.output_schema(SLOTS).unwrap().unwrap();
+    let busy = calendar.output_schema(CAL_FREE_BUSY).unwrap().unwrap();
+    assert_eq!(
+        schema,
+        json!({
+            "type":"object","additionalProperties":false,"required":["slots"],
+            "properties":{"slots":busy["properties"]["busy"]}
+        })
+    );
+    assert_eq!(
+        ALL.output_schema("calendar_find_slots "),
+        Err(ToolUnavailable)
+    );
+}
+
+#[test]
+fn slot_results_require_complete_coverage_and_exact_ordered_alternatives() {
+    use mcp::contracts::{SlotCoverage::*, SlotInterval};
+    use mcp::limits::{MAX_RESPONSE_BYTES, MAX_RESULTS};
+
+    let mut request = slot_request();
+    request["end"] = json!(172800);
+    let mut args = ALL
+        .decode_calendar_find_slots(SLOTS, request.to_string().as_bytes())
+        .unwrap()
+        .unwrap();
+    let disabled = Capabilities {
+        calendar: false,
+        ..ALL
+    };
+    assert_eq!(
+        disabled
+            .calendar_find_slots_result(&args, Incomplete, usize::MAX)
+            .err(),
+        Some(ToolUnavailable)
+    );
+    assert_eq!(
+        ALL.calendar_find_slots_result(&args, Incomplete, 0).err(),
+        Some(ResourceUnavailable)
+    );
+    let render = |slots: &[SlotInterval], outer| {
+        ALL.calendar_find_slots_result(&args, Complete(slots), outer)
+            .map(|r| serde_json::to_vec(&r).unwrap())
+    };
+    assert_eq!(render(&[], 0).unwrap(), br#"{"slots":[]}"#);
+    let slot = |start| SlotInterval {
+        start,
+        end: start + 1800,
+    };
+    let rows = [slot(0), slot(900), slot(2700), slot(171000)];
+    let bytes = render(&rows, 0).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+        json!({"slots":[
+            {"start":0,"end":1800},{"start":900,"end":2700},
+            {"start":2700,"end":4500},{"start":171000,"end":172800}
+        ]})
+    );
+    let outer = MAX_RESPONSE_BYTES - bytes.len();
+    assert_eq!(render(&rows, outer).unwrap(), bytes);
+    assert_eq!(render(&rows, outer + 1), Err(LimitExceeded));
+    assert_eq!(render(&[], usize::MAX), Err(LimitExceeded));
+    for invalid in [
+        slot(-1),
+        slot(171001),
+        SlotInterval {
+            start: 0,
+            end: 1799,
+        },
+        SlotInterval {
+            start: 0,
+            end: 1801,
+        },
+        SlotInterval { start: 1, end: 0 },
+        SlotInterval {
+            start: i64::MAX,
+            end: i64::MIN,
+        },
+    ] {
+        assert_eq!(render(&[invalid], 0), Err(InvalidArguments));
+    }
+    assert_eq!(render(&[slot(900), slot(900)], 0), Err(InvalidArguments));
+    assert_eq!(render(&[slot(900), slot(0)], 0), Err(InvalidArguments));
+    let mut many: Vec<_> = (0..=MAX_RESULTS).map(|i| slot(i as i64 * 900)).collect();
+    assert!(render(&many[..MAX_RESULTS], 0).is_ok());
+    assert_eq!(render(&many, 0), Err(LimitExceeded));
+    many[0].end = 0;
+    assert_eq!(render(&many, 0), Err(LimitExceeded));
+
+    for start in [i64::MIN, -900, i64::MAX - 1800] {
+        args.range.start = start;
+        args.range.end = start + 1800;
+        assert!(ALL
+            .calendar_find_slots_result(&args, Complete(&[slot(start)]), 0)
+            .is_ok());
+    }
+    for (start, end, zone) in [
+        (0, 86400, Some("../UTC".to_owned())),
+        (1, 0, None),
+        (i64::MIN, i64::MAX, None),
+        (0, 31622401, None),
+    ] {
+        args.range.start = start;
+        args.range.end = end;
+        args.range.timezone = zone;
+        assert_eq!(
+            ALL.calendar_find_slots_result(&args, Complete(&[]), 0)
+                .err(),
+            Some(InvalidArguments)
+        );
+    }
+    args.range.end = 86400;
+    args.duration_minutes = 1440;
+    let day = [SlotInterval {
+        start: 0,
+        end: 86400,
+    }];
+    assert!(ALL
+        .calendar_find_slots_result(&args, Complete(&day), 0)
+        .is_ok());
+    for duration in [0, 1441, i64::MAX] {
+        args.duration_minutes = duration;
+        assert_eq!(
+            ALL.calendar_find_slots_result(&args, Complete(&[]), 0)
+                .err(),
+            Some(InvalidArguments)
+        );
+    }
+    args.duration_minutes = 30;
+    args.range.end = args.range.start;
+    assert_eq!(
+        ALL.calendar_find_slots_result(&args, Complete(&[]), 0)
+            .err(),
+        Some(InvalidArguments)
+    );
 }
