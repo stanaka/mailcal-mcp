@@ -113,6 +113,35 @@ sorted, strictly separated half-open intervals. Incomplete coverage returns
 256 KiB including the envelope returns `LimitExceeded`. Never truncate or
 paginate availability. Request a shorter range if the result is too large.
 
+## Calendar slot search arguments
+
+Pass the original JSON object to `Capabilities::decode_calendar_find_slots`.
+The range, optional calendar selection, optional timezone and 65,536-byte
+limit follow the free/busy rules. For example, this request searches
+Thursday in UTC for a 30-minute meeting with a 15-minute start interval.
+
+```json
+{
+  "start": 0, "end": 86400, "timezone": "Etc/UTC",
+  "duration_minutes": 30, "interval_minutes": 15,
+  "buffer_before_minutes": 0, "buffer_after_minutes": 10,
+  "working_hours": [{"weekday": 4, "start_minute": 540, "end_minute": 1020}]
+}
+```
+
+Supply all four minute fields as integers. Duration and start interval
+must be 1–1440. Each buffer must be 0–1440. Supply one to seven working
+windows, at most one per ISO weekday (Monday 1 through Sunday 7).
+Omitted days have no working hours. Each half-open window uses local
+minutes from midnight in the effective timezone. Its start must be
+0–1439 and its end must be later, up to 1440 (the next midnight).
+Split overnight windows across days. Pagination is unsupported.
+
+The pending #13 handler must resolve the zone, apply local working hours
+across DST changes, and verify policy and complete calendar coverage
+including the time needed for buffers. A valid request can have no
+matching slots. Missing coverage must never imply availability.
+
 ## Calendar event retrieval arguments
 
 Pass the original JSON object bytes to `Capabilities::decode_calendar_get_event`
