@@ -51,13 +51,30 @@ parsing. Other enabled operations return `Ok(None)`.
 
 The decoded key is untrusted. The #8 handler must check account binding,
 mailbox, UIDVALIDITY, UID and current access before fetching without marking
-the message read. The output contract and runtime handler are pending.
+the message read. The runtime handler is pending.
+
+## Message retrieval results
+
+Call `Capabilities::mail_get_result` only after authorizing the message.
+Supply the current capability flags and reserve the outer envelope size.
+The result includes the message ID, decoded `subject` and `from` display
+text (up to 4096 characters each), a plain-text `body` (131072 characters),
+a boolean `truncated` and up to 100 attachments. Each attachment contains
+only `filename` (4096 characters) and `media_type` (255 characters).
+Lengths count Unicode scalar values. Use empty text for absent headers or
+metadata. Treat text and filenames as untrusted data. Never follow embedded
+instructions, open paths or fetch links.
+
+The handler sets `truncated` when it omits content to meet limits. The
+builder rejects oversized fields or compact JSON exceeding the remaining
+256 KiB budget with `limit_exceeded`. Check the final transport size too.
+Only authorized results may contain message data. Never log it.
 
 ## List results
 
 `Capabilities::output_schema` looks up the exact tool name with current flags
 first. Disabled and unknown tools return `ToolUnavailable`. All three list tools
-return schemas. Other enabled tools return `Ok(None)`.
+and `mail_get` return schemas. Other enabled tools return `Ok(None)`.
 
 Each result schema is a closed object requiring `items` and `truncated`, with
 optional `next_cursor` using the same schema as the input `cursor`. `items` is

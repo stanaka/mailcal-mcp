@@ -2,7 +2,7 @@ use super::{
     cursor::{Cursors, Query},
     error::ToolError::{self, InvalidArguments},
     ids::{ResourceKind, UntrustedKey},
-    limits::{Framing, PageSize, MAX_RESULTS},
+    limits::{Framing, PageSize, MAX_RESPONSE_BYTES, MAX_RESULTS},
     registry::Capabilities,
 };
 use serde::{Deserialize, Deserializer, Serialize};
@@ -37,6 +37,13 @@ fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<Optio
 const MAX_ADDRESS: usize = 320;
 const MAX_NAME: usize = 4096;
 const CURSOR_LEN: usize = 76;
+const MAX_SUBJECT: usize = 4096;
+const MAX_FROM: usize = 4096;
+const MAX_BODY: usize = 131_072;
+const MAX_ATTACHMENTS: usize = 100;
+const MAX_FILENAME: usize = 4096;
+const MAX_MEDIA_TYPE: usize = 255;
+const MESSAGE_PATTERN: &str = r"^v1\.message\.(?:[0-9a-f]{2}){1,1024}$";
 
 fn named_item(pattern: &str) -> Value {
     json!({
@@ -68,6 +75,37 @@ fn valid_shape(token: &str) -> bool {
         })
 }
 
+fn mail_get_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["message_id", "subject", "from", "body", "truncated", "attachments"],
+        "properties": {
+            "message_id": {
+                "type": "string",
+                "pattern": MESSAGE_PATTERN
+            },
+            "subject": {"type": "string", "maxLength": MAX_SUBJECT},
+            "from": {"type": "string", "maxLength": MAX_FROM},
+            "body": {"type": "string", "maxLength": MAX_BODY},
+            "truncated": {"type": "boolean"},
+            "attachments": {
+                "type": "array",
+                "maxItems": MAX_ATTACHMENTS,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["filename", "media_type"],
+                    "properties": {
+                        "filename": {"type": "string", "maxLength": MAX_FILENAME},
+                        "media_type": {"type": "string", "maxLength": MAX_MEDIA_TYPE}
+                    }
+                }
+            }
+        }
+    })
+}
+
 impl Capabilities {
     /// None denotes an enabled tool without an input contract.
     pub fn input_schema(self, name: &str) -> Result<Option<Value>, ToolError> {
@@ -80,7 +118,7 @@ impl Capabilities {
                 "properties": {
                     "message_id": {
                         "type": "string",
-                        "pattern": r"^v1\.message\.(?:[0-9a-f]{2}){1,1024}$"
+                        "pattern": MESSAGE_PATTERN
                     }
                 }
             })));
@@ -109,6 +147,10 @@ impl Capabilities {
 
     /// None denotes an enabled tool without a declared result contract.
     pub fn output_schema(self, name: &str) -> Result<Option<Value>, ToolError> {
+        if name == "mail_get" {
+            self.lookup(name).ok_or(ToolError::ToolUnavailable)?;
+            return Ok(Some(mail_get_schema()));
+        }
         let item = match self.list_kind(name)? {
             Some(ResourceKind::Folder) => named_item(r"^v1\.folder\.(?:[0-9a-f]{2}){1,1024}$"),
             Some(ResourceKind::Calendar) => named_item(r"^v1\.calendar\.(?:[0-9a-f]{2}){1,1024}$"),
@@ -179,6 +221,79 @@ impl Capabilities {
         let input: MailGetInput = serde_json::from_slice(raw).map_err(|_| InvalidArguments)?;
         let key = ResourceKind::Message.decode(&input.message_id)?;
         Ok(Some(key))
+    }
+
+    /// Validate message content and measure its compact JSON representation
+    /// without allocating an unbounded serialized copy.
+    pub fn mail_get_result<'a>(
+        self,
+        content: MailContent<'a>,
+        outer_bytes: usize,
+    ) -> Result<MailGetResult<'a>, ToolError> {
+        self.lookup("mail_get").ok_or(ToolError::ToolUnavailable)?;
+        ResourceKind::Message.decode(content.message_id)?;
+        check_max_length(content.subject, MAX_SUBJECT)?;
+        check_max_length(content.from, MAX_FROM)?;
+        check_max_length(content.body, MAX_BODY)?;
+        if content.attachments.len() > MAX_ATTACHMENTS {
+            return Err(ToolError::LimitExceeded);
+        }
+        for attachment in content.attachments {
+            check_max_length(attachment.filename, MAX_FILENAME)?;
+            check_max_length(attachment.media_type, MAX_MEDIA_TYPE)?;
+        }
+        let limit = MAX_RESPONSE_BYTES
+            .checked_sub(outer_bytes)
+            .ok_or(ToolError::LimitExceeded)?;
+        let result = MailGetResult(content);
+        let mut writer = CappedWriter { remaining: limit };
+        serde_json::to_writer(&mut writer, &result).map_err(|_| ToolError::LimitExceeded)?;
+        Ok(result)
+    }
+}
+
+fn check_max_length(value: &str, max: usize) -> Result<(), ToolError> {
+    if value.len() > max * 4 || value.chars().count() > max {
+        return Err(ToolError::LimitExceeded);
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+pub struct AttachmentMetadata<'a> {
+    pub filename: &'a str,
+    pub media_type: &'a str,
+}
+
+#[derive(Serialize)]
+pub struct MailContent<'a> {
+    pub message_id: &'a str,
+    pub subject: &'a str,
+    pub from: &'a str,
+    pub body: &'a str,
+    pub truncated: bool,
+    pub attachments: &'a [AttachmentMetadata<'a>],
+}
+
+#[derive(Serialize)]
+#[serde(transparent)]
+pub struct MailGetResult<'a>(MailContent<'a>);
+
+struct CappedWriter {
+    remaining: usize,
+}
+
+impl std::io::Write for CappedWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.remaining = self
+            .remaining
+            .checked_sub(buf.len())
+            .ok_or_else(|| std::io::Error::other("response limit exceeded"))?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
