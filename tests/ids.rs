@@ -74,14 +74,16 @@ fn malformed_and_unsupported_ids_fail_without_normalization() {
 #[test]
 fn diagnostics_omit_raw_and_encoded_keys() {
     for &(_, marker) in redaction::markers::ALL {
-        let id = Message.encode(marker.as_bytes()).unwrap();
-        let key = Message.decode(&id).unwrap();
-        assert_eq!(format!("{key:?}"), "UntrustedKey([redacted])");
-        let error = Message.decode(&format!("{id}{marker}")).unwrap_err();
-        assert_eq!(error, ToolError::InvalidArguments);
-        assert_eq!(error.retry(), RetryGuidance::DoNotRetry);
-        let diagnostics = format!("{error:?} {error}");
-        redaction::check_diagnostics(diagnostics.as_bytes()).unwrap();
-        assert!(!diagnostics.contains(&id));
+        for (kind, _) in KINDS {
+            let id = kind.encode(marker.as_bytes()).unwrap();
+            let key = kind.decode(&id).unwrap();
+            assert_eq!(format!("{key:?}"), "UntrustedKey([redacted])");
+            let error = kind.decode(&format!("{id}{marker}")).unwrap_err();
+            assert_eq!(error, ToolError::InvalidArguments);
+            assert_eq!(error.retry(), RetryGuidance::DoNotRetry);
+            let diagnostics = format!("{error:?} {error}");
+            redaction::check_diagnostics(diagnostics.as_bytes()).unwrap();
+            assert!(!diagnostics.contains(&id));
+        }
     }
 }
