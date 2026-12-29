@@ -129,6 +129,48 @@ and compares bytes. Reinspect the child. Codex owns final testing, review,
 signing, pushes, PRs and merging. Set an external CARGO_TARGET_DIR when
 running project checks so ignored build artifacts stay out of the child.
 
+### Watching an assignment
+
+Open the `omp #ISSUE` terminal in the Orca child while the assignment runs.
+Use a short, public ASCII title describing the work. The coordinator entry
+shows this brief and any template guidance. The raw prompt stays out of the
+display. The broker reports the model, assigned paths, check results, patch
+counts and elapsed time. During model execution a heartbeat every 15 seconds
+reports time remaining and the last CLI stdout activity. Activity includes
+protocol events and does not indicate percent complete.
+
+The session is read-only. The pinned CLI runs in JSON mode with no saved
+session or tools. Public omp updates are short sentences selected by the
+model from a fixed list. Only validated updates get the omp label. Buffered
+updates may appear at completion. A silent worker still gets broker updates.
+Private reasoning, raw events, stderr, source text and patch contents are
+excluded from the timeline. Only the final assistant response supplies
+proposed edits, subject to the usual broker checks.
+
+From the primary checkout, replace ID with the assignment ID returned by
+`start`. Follow prints the retained timeline and new events once per second
+until the worker finishes or an hour elapses. Ctrl-C stops the viewer only.
+
+```sh
+~/.codex/bin/mailcal-seatbelt/mailcal-orca history ID
+~/.codex/bin/mailcal-seatbelt/mailcal-orca follow ID
+```
+
+Up to 192 events are kept in the private local assignment record. History
+expires seven days after cleanup and is pruned on the next start. The
+existing 200-record cap can evict it earlier. Orca terminal scrollback is
+separate. Existing status, summary and orchestration reports exclude the
+timeline. Older jobs have no replay.
+
+Initial model limits are 600 seconds for implementation or mixed edits,
+300 for tests alone and 180 for documentation alone. One correction gets
+300 seconds. The summary includes per-attempt timing, first and last CLI
+output, stdout bytes, termination by the broker and a sanitized failure
+category when available. Timeout, provider limits and connectivity problems
+hand work back to the coordinator. No automatic provider retries occur.
+
+### Handoff and cleanup
+
 Use `summary ID` for compact progress and failure details. For an edit in
 `needs_reassignment`, confirm worker exit and run `takeover ID` from the
 primary checkout before making coordinator edits. This verifies the clean
