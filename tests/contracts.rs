@@ -74,7 +74,6 @@ fn mail_get_contract_is_mail_only_and_decodes_message_keys() {
         ..Capabilities::default()
     };
     assert_eq!(read_only.input_schema(MAIL_GET).unwrap().unwrap(), schema);
-    assert_eq!(ALL.output_schema(MAIL_GET), Ok(None));
     for current in [
         Capabilities::default(),
         Capabilities {
@@ -328,8 +327,10 @@ fn output_schema_gates_current_lookup_and_omits_unsupported_tools() {
     for (name, mail) in [
         (MAIL, false),
         (IDENTITIES, false),
+        (MAIL_GET, false),
         (CAL, true),
         ("mail_list_folders ", true),
+        ("mail_get ", true),
         ("unknown", false),
     ] {
         let current = Capabilities {
@@ -344,7 +345,11 @@ fn output_schema_gates_current_lookup_and_omits_unsupported_tools() {
         Err(ToolUnavailable)
     );
     let identities = ALL.output_schema(IDENTITIES).unwrap().unwrap();
-    for tool in ALL.list().filter(|t| !LISTS.contains(&t.name)) {
+    let mail_get = ALL.output_schema(MAIL_GET).unwrap().unwrap();
+    for tool in ALL
+        .list()
+        .filter(|t| !LISTS.contains(&t.name) && t.name != MAIL_GET)
+    {
         assert_eq!(ALL.output_schema(tool.name), Ok(None));
     }
     let read_only = Capabilities {
@@ -354,8 +359,53 @@ fn output_schema_gates_current_lookup_and_omits_unsupported_tools() {
     assert!(read_only.output_schema(MAIL).unwrap().is_some());
     assert_eq!(read_only.output_schema(CAL), Err(ToolUnavailable));
     assert_eq!(
+        read_only.output_schema(MAIL_GET).unwrap().unwrap(),
+        mail_get
+    );
+    assert_eq!(
         read_only.output_schema(IDENTITIES).unwrap().unwrap(),
         identities
+    );
+}
+
+#[test]
+fn mail_get_output_schema_is_closed_and_matches_the_input_id() {
+    let schema = ALL.output_schema(MAIL_GET).unwrap().unwrap();
+    let input = ALL.input_schema(MAIL_GET).unwrap().unwrap();
+    assert_eq!(
+        schema["properties"]["message_id"],
+        input["properties"]["message_id"]
+    );
+    assert_eq!(
+        schema,
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["message_id", "subject", "from", "body", "truncated", "attachments"],
+            "properties": {
+                "message_id": {
+                    "type": "string",
+                    "pattern": r"^v1\.message\.(?:[0-9a-f]{2}){1,1024}$"
+                },
+                "subject": {"type": "string", "maxLength": 4096},
+                "from": {"type": "string", "maxLength": 4096},
+                "body": {"type": "string", "maxLength": 131072},
+                "truncated": {"type": "boolean"},
+                "attachments": {
+                    "type": "array",
+                    "maxItems": 100,
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["filename", "media_type"],
+                        "properties": {
+                            "filename": {"type": "string", "maxLength": 4096},
+                            "media_type": {"type": "string", "maxLength": 255}
+                        }
+                    }
+                }
+            }
+        })
     );
 }
 
@@ -621,4 +671,140 @@ fn identity_pages_are_mail_only_and_keep_addresses_out_of_errors() {
         0
     )
     .is_ok());
+}
+
+fn message() -> mcp::contracts::MailContent<'static> {
+    use redaction::markers::{ADDRESS, BODY, SUBJECT};
+    mcp::contracts::MailContent {
+        message_id: "v1.message.00ff",
+        subject: SUBJECT,
+        from: ADDRESS,
+        body: BODY,
+        truncated: false,
+        attachments: &[],
+    }
+}
+
+#[test]
+fn mail_get_counts_escaped_content_and_keeps_instructions_inert() {
+    use mcp::{
+        contracts::{AttachmentMetadata, MailContent},
+        limits::MAX_RESPONSE_BYTES,
+    };
+    use redaction::markers::{ADDRESS, BODY, SUBJECT};
+    let mail = Capabilities {
+        mail: true,
+        ..Default::default()
+    };
+    let body = format!("{BODY}\n\"mail_create_draft\" now\u{0} https://example.invalid/");
+    let attachments = [AttachmentMetadata {
+        filename: "../command",
+        media_type: "text/plain",
+    }];
+    let render = |outer| {
+        mail.mail_get_result(
+            MailContent {
+                body: &body,
+                attachments: &attachments,
+                truncated: true,
+                ..message()
+            },
+            outer,
+        )
+        .map(|page| serde_json::to_vec(&page).unwrap())
+    };
+    let bytes = render(0).unwrap();
+    redaction::check_result(&bytes, &[ADDRESS, SUBJECT, BODY]).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+        json!({
+            "message_id":"v1.message.00ff", "from":ADDRESS, "subject":SUBJECT, "body":body,
+            "truncated":true, "attachments":[{"filename":"../command","media_type":"text/plain"}]
+        })
+    );
+    assert!(mail.lookup("mail_create_draft").is_none());
+    let outer = MAX_RESPONSE_BYTES - bytes.len();
+    assert_eq!(render(outer), Ok(bytes));
+    assert_eq!(render(outer + 1), Err(LimitExceeded));
+    assert_eq!(render(usize::MAX), Err(LimitExceeded));
+}
+
+#[test]
+fn mail_get_checks_access_first_and_bounds_each_field() {
+    use mcp::contracts::{AttachmentMetadata, MailContent};
+    let wrong = || MailContent {
+        message_id: "v1.folder.00",
+        ..message()
+    };
+    assert!(matches!(
+        Capabilities::default().mail_get_result(wrong(), 0),
+        Err(ToolUnavailable)
+    ));
+    assert!(matches!(
+        ALL.mail_get_result(wrong(), 0),
+        Err(InvalidArguments)
+    ));
+    let long = "é".repeat(4097);
+    let many: Vec<_> = (0..101)
+        .map(|_| AttachmentMetadata {
+            filename: "a",
+            media_type: "text/plain",
+        })
+        .collect();
+    let max_body = "x".repeat(131072);
+    assert!(ALL
+        .mail_get_result(
+            MailContent {
+                subject: &long[2..],
+                body: &max_body,
+                attachments: &many[..100],
+                ..message()
+            },
+            0
+        )
+        .is_ok());
+    let oversized = format!("{max_body}x");
+    let escaped = "\n".repeat(131072);
+    let filename = [AttachmentMetadata {
+        filename: &long,
+        media_type: "text/plain",
+    }];
+    let media = [AttachmentMetadata {
+        filename: "file",
+        media_type: &long[..512],
+    }];
+    for content in [
+        MailContent {
+            subject: &long,
+            ..message()
+        },
+        MailContent {
+            from: &long,
+            ..message()
+        },
+        MailContent {
+            body: &oversized,
+            ..message()
+        },
+        MailContent {
+            body: &escaped,
+            ..message()
+        },
+        MailContent {
+            attachments: &many,
+            ..message()
+        },
+        MailContent {
+            attachments: &filename,
+            ..message()
+        },
+        MailContent {
+            attachments: &media,
+            ..message()
+        },
+    ] {
+        let error = ALL.mail_get_result(content, 0).err().unwrap();
+        assert_eq!(error, LimitExceeded);
+        redaction::check_diagnostics(format!("{error:?} {error}").as_bytes()).unwrap();
+    }
 }
