@@ -40,6 +40,28 @@ with the current query and authorization even for the first page. Reapply
 folder or calendar policy and time restrictions before counts and pagination,
 then enforce the response limits below. Run `cargo test --locked --test contracts`.
 
+## Calendar search arguments
+
+Pass the original JSON object (at most 8192 bytes) to
+`Capabilities::decode_calendar_search_events` with current capabilities.
+For example, `{"start":0,"end":86400,"timezone":"Etc/UTC","page_size":10}`
+searches the first day of 1970 UTC. The required signed 64-bit Unix seconds
+define a half-open range including `start` and excluding `end`. The duration
+must be positive and at most 31,622,400 seconds (366 days).
+
+Omit `calendar_id` to search all currently authorized calendars or supply
+one opaque calendar ID. Omit `timezone` to use the configured default.
+An override accepts up to 255 ASCII bytes in slash-separated components.
+Each starts with a letter, digit or underscore and may also contain plus
+and minus signs thereafter. `page_size` and `cursor` follow the list rules.
+Unknown, duplicate, null or malformed fields return `InvalidArguments`.
+
+Decoding checks timezone syntax only. The #12 handler must resolve the
+effective zone against IANA data before use, reject unknown zones, and bind
+the cursor to the effective query including the range, zone and calendar
+selection. Never interpret a zone as a file path. Recheck current calendar
+and occurrence policy on every page. The runtime handler is pending.
+
 ## Calendar event retrieval arguments
 
 Pass the original JSON object bytes to `Capabilities::decode_calendar_get_event`

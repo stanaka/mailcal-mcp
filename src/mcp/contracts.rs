@@ -26,6 +26,30 @@ impl ListArguments {
     }
 }
 
+/// Half-open Unix-second range. The handler must resolve the zone and authorize occurrences.
+pub struct CalendarSearchArguments {
+    pub start: i64,
+    pub end: i64,
+    pub calendar: Option<UntrustedKey>,
+    pub timezone: Option<String>,
+    pub page: ListArguments,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CalendarSearchInput {
+    start: i64,
+    end: i64,
+    #[serde(default, deserialize_with = "present")]
+    calendar_id: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    timezone: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    page_size: Option<i64>,
+    #[serde(default, deserialize_with = "present")]
+    cursor: Option<String>,
+}
+
 pub struct MailSearchArguments {
     /// None means Inbox. A decoded key still requires authorization.
     pub folder: Option<UntrustedKey>,
@@ -203,6 +227,41 @@ fn search_text_schema() -> Value {
     })
 }
 
+const MAX_SEARCH_SECONDS: i64 = 366 * 86400;
+const MAX_ZONE: usize = 255;
+
+fn calendar_search_schema() -> Value {
+    let instant = json!({"type":"integer", "minimum":i64::MIN, "maximum":i64::MAX});
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["start", "end"],
+        "properties": {
+            "start": instant,
+            "end": instant,
+            "calendar_id": {"type":"string","pattern":CALENDAR_PATTERN},
+            "timezone": {
+                "type":"string","minLength":1,"maxLength":MAX_ZONE,
+                "pattern": "^[A-Za-z0-9_][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_][A-Za-z0-9_+-]*)*$"
+            },
+            "page_size": page_size_schema(),
+            "cursor": cursor_schema()
+        }
+    })
+}
+
+// Syntax only. Never use a supplied zone name as a filesystem path.
+fn valid_zone_name(zone: &str) -> bool {
+    zone.len() <= MAX_ZONE
+        && zone.split('/').all(|part| {
+            let mut bytes = part.bytes();
+            bytes
+                .next()
+                .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-'))
+        })
+}
+
 fn mail_search_schema() -> Value {
     json!({
         "type": "object",
@@ -266,6 +325,10 @@ impl Capabilities {
                     }
                 }
             })));
+        }
+        if name == "calendar_search_events" {
+            self.lookup(name).ok_or(ToolError::ToolUnavailable)?;
+            return Ok(Some(calendar_search_schema()));
         }
         if name == "mail_search" {
             self.lookup(name).ok_or(ToolError::ToolUnavailable)?;
@@ -386,6 +449,43 @@ impl Capabilities {
             serde_json::from_slice(raw).map_err(|_| InvalidArguments)?;
         let key = ResourceKind::Event.decode(&input.event_id)?;
         Ok(Some(key))
+    }
+
+    pub fn decode_calendar_search_events(
+        self,
+        name: &str,
+        raw: &[u8],
+    ) -> Result<Option<CalendarSearchArguments>, ToolError> {
+        self.lookup(name).ok_or(ToolError::ToolUnavailable)?;
+        if name != "calendar_search_events" {
+            return Ok(None);
+        }
+        if raw.len() > 8192 || !raw.trim_ascii_start().starts_with(b"{") {
+            return Err(InvalidArguments);
+        }
+        let input: CalendarSearchInput =
+            serde_json::from_slice(raw).map_err(|_| InvalidArguments)?;
+        let span = input.end.checked_sub(input.start).ok_or(InvalidArguments)?;
+        if !(1..=MAX_SEARCH_SECONDS).contains(&span)
+            || input
+                .timezone
+                .as_deref()
+                .is_some_and(|z| !valid_zone_name(z))
+        {
+            return Err(InvalidArguments);
+        }
+        let calendar = input
+            .calendar_id
+            .as_deref()
+            .map(|id| ResourceKind::Calendar.decode(id))
+            .transpose()?;
+        Ok(Some(CalendarSearchArguments {
+            start: input.start,
+            end: input.end,
+            calendar,
+            timezone: input.timezone,
+            page: ListArguments::new(input.page_size, input.cursor)?,
+        }))
     }
 
     pub fn decode_mail_search(
