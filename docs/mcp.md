@@ -142,6 +142,24 @@ across DST changes, and verify policy and complete calendar coverage
 including the time needed for buffers. A valid request can have no
 matching slots. Missing coverage must never imply availability.
 
+## Calendar slot search results
+
+Call `Capabilities::calendar_find_slots_result` with decoded arguments,
+coverage and the transport envelope size in bytes. For example,
+`{"slots":[{"start":32400,"end":34200},{"start":33300,"end":35100}]}`
+offers two overlapping 30-minute alternatives. Each half-open interval
+uses Unix seconds, fits inside the request and lasts exactly the requested
+number of elapsed minutes. Starts must strictly increase. Adjacent slots
+are valid too. The result contains no event details or identifiers.
+
+Only pass `SlotCoverage::Complete` after the #13 handler has verified
+coverage and applied access policy, working hours, start interval,
+buffers and timezone rules. An empty list then means no matching slots.
+Incomplete coverage returns `ResourceUnavailable`. More than 100 slots
+or a response exceeding 256 KiB including the envelope returns
+`LimitExceeded`. Never silently truncate or paginate. Narrow the range
+or increase the start interval to reduce the result size.
+
 ## Calendar event retrieval arguments
 
 Pass the original JSON object bytes to `Capabilities::decode_calendar_get_event`
