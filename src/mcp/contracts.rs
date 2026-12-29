@@ -42,6 +42,21 @@ pub struct CalendarFreeBusyArguments {
     pub timezone: Option<String>,
 }
 
+pub struct WorkingHours {
+    pub weekday: i64,
+    pub start_minute: i64,
+    pub end_minute: i64,
+}
+
+pub struct CalendarFindSlotsArguments {
+    pub range: CalendarFreeBusyArguments,
+    pub duration_minutes: i64,
+    pub interval_minutes: i64,
+    pub buffer_before_minutes: i64,
+    pub buffer_after_minutes: i64,
+    pub working_hours: Vec<WorkingHours>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CalendarSearchInput {
@@ -66,6 +81,22 @@ struct CalendarFreeBusyInput {
     calendar_ids: Option<Vec<String>>,
     #[serde(default, deserialize_with = "present")]
     timezone: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CalendarFindSlotsInput {
+    start: i64,
+    end: i64,
+    #[serde(default, deserialize_with = "present")]
+    calendar_ids: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present")]
+    timezone: Option<String>,
+    duration_minutes: i64,
+    interval_minutes: i64,
+    buffer_before_minutes: i64,
+    buffer_after_minutes: i64,
+    working_hours: Vec<WorkingHours>,
 }
 
 pub struct MailSearchArguments {
@@ -124,6 +155,45 @@ struct MailSearchInput {
 // Only omission selects the default. Explicit null must fail.
 fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)
+}
+
+impl<'de> Deserialize<'de> for WorkingHours {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{value::MapAccessDeserializer, MapAccess, Visitor};
+
+        struct WorkingHoursVisitor;
+
+        impl<'de> Visitor<'de> for WorkingHoursVisitor {
+            type Value = WorkingHours;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a working hours object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                // Require object syntax while retaining Serde's duplicate field checks.
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Window {
+                    weekday: i64,
+                    start_minute: i64,
+                    end_minute: i64,
+                }
+                let Window {
+                    weekday,
+                    start_minute,
+                    end_minute,
+                } = Window::deserialize(MapAccessDeserializer::new(map))?;
+                Ok(WorkingHours {
+                    weekday,
+                    start_minute,
+                    end_minute,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(WorkingHoursVisitor)
+    }
 }
 
 const MAX_ADDRESS: usize = 320;
@@ -296,24 +366,75 @@ fn calendar_search_schema() -> Value {
     })
 }
 
-fn calendar_free_busy_schema() -> Value {
+fn integer_range_schema(minimum: i64, maximum: i64) -> Value {
+    json!({"type": "integer", "minimum": minimum, "maximum": maximum})
+}
+
+fn calendar_selection_properties() -> Value {
+    json!({
+        "start": instant_schema(),
+        "end": instant_schema(),
+        "calendar_ids": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": MAX_FREE_BUSY_CALENDARS,
+            "uniqueItems": true,
+            "items": {"type":"string","pattern":CALENDAR_PATTERN}
+        },
+        "timezone": timezone_schema()
+    })
+}
+
+fn calendar_selection_schema(extra: Value, required: &[&str]) -> Value {
+    let mut properties = calendar_selection_properties();
+    if let (Value::Object(properties), Value::Object(extra)) = (&mut properties, extra) {
+        properties.extend(extra);
+    }
     json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["start", "end"],
-        "properties": {
-            "start": instant_schema(),
-            "end": instant_schema(),
-            "calendar_ids": {
+        "required": required,
+        "properties": properties
+    })
+}
+
+fn calendar_free_busy_schema() -> Value {
+    calendar_selection_schema(json!({}), &["start", "end"])
+}
+
+fn calendar_find_slots_schema() -> Value {
+    calendar_selection_schema(
+        json!({
+            "duration_minutes": integer_range_schema(1, 1440),
+            "interval_minutes": integer_range_schema(1, 1440),
+            "buffer_before_minutes": integer_range_schema(0, 1440),
+            "buffer_after_minutes": integer_range_schema(0, 1440),
+            "working_hours": {
                 "type": "array",
                 "minItems": 1,
-                "maxItems": MAX_FREE_BUSY_CALENDARS,
-                "uniqueItems": true,
-                "items": {"type":"string","pattern":CALENDAR_PATTERN}
-            },
-            "timezone": timezone_schema()
-        }
-    })
+                "maxItems": 7,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["weekday", "start_minute", "end_minute"],
+                    "properties": {
+                        "weekday": integer_range_schema(1, 7),
+                        "start_minute": integer_range_schema(0, 1439),
+                        "end_minute": integer_range_schema(1, 1440)
+                    }
+                }
+            }
+        }),
+        &[
+            "start",
+            "end",
+            "duration_minutes",
+            "interval_minutes",
+            "buffer_before_minutes",
+            "buffer_after_minutes",
+            "working_hours",
+        ],
+    )
 }
 
 fn calendar_free_busy_output_schema() -> Value {
@@ -359,6 +480,38 @@ fn validate_calendar_time(start: i64, end: i64, timezone: Option<&str>) -> Resul
         return Err(InvalidArguments);
     }
     Ok(())
+}
+
+fn validate_calendar_selection(
+    start: i64,
+    end: i64,
+    timezone: Option<String>,
+    calendar_ids: Option<Vec<String>>,
+) -> Result<CalendarFreeBusyArguments, ToolError> {
+    validate_calendar_time(start, end, timezone.as_deref())?;
+    let calendars = match calendar_ids {
+        None => None,
+        Some(ids) => {
+            if !(1..=MAX_FREE_BUSY_CALENDARS).contains(&ids.len()) {
+                return Err(InvalidArguments);
+            }
+            let mut keys = Vec::with_capacity(ids.len());
+            for id in ids {
+                let key = ResourceKind::Calendar.decode(&id)?;
+                if keys.contains(&key) {
+                    return Err(InvalidArguments);
+                }
+                keys.push(key);
+            }
+            Some(keys)
+        }
+    };
+    Ok(CalendarFreeBusyArguments {
+        start,
+        end,
+        calendars,
+        timezone,
+    })
 }
 
 fn mail_search_schema() -> Value {
@@ -432,6 +585,10 @@ impl Capabilities {
         if name == "calendar_free_busy" {
             self.lookup(name).ok_or(ToolError::ToolUnavailable)?;
             return Ok(Some(calendar_free_busy_schema()));
+        }
+        if name == "calendar_find_slots" {
+            self.lookup(name).ok_or(ToolError::ToolUnavailable)?;
+            return Ok(Some(calendar_find_slots_schema()));
         }
         if name == "mail_search" {
             self.lookup(name).ok_or(ToolError::ToolUnavailable)?;
@@ -602,29 +759,64 @@ impl Capabilities {
         }
         let input: CalendarFreeBusyInput =
             serde_json::from_slice(raw).map_err(|_| InvalidArguments)?;
-        validate_calendar_time(input.start, input.end, input.timezone.as_deref())?;
-        let calendars = match input.calendar_ids {
-            None => None,
-            Some(ids) => {
-                if !(1..=MAX_FREE_BUSY_CALENDARS).contains(&ids.len()) {
-                    return Err(InvalidArguments);
-                }
-                let mut keys = Vec::with_capacity(ids.len());
-                for id in ids {
-                    let key = ResourceKind::Calendar.decode(&id)?;
-                    if keys.contains(&key) {
-                        return Err(InvalidArguments);
-                    }
-                    keys.push(key);
-                }
-                Some(keys)
+        Ok(Some(validate_calendar_selection(
+            input.start,
+            input.end,
+            input.timezone,
+            input.calendar_ids,
+        )?))
+    }
+
+    pub fn decode_calendar_find_slots(
+        self,
+        name: &str,
+        raw: &[u8],
+    ) -> Result<Option<CalendarFindSlotsArguments>, ToolError> {
+        self.lookup(name).ok_or(ToolError::ToolUnavailable)?;
+        if name != "calendar_find_slots" {
+            return Ok(None);
+        }
+        if raw.len() > MAX_FREE_BUSY_BYTES || !raw.trim_ascii_start().starts_with(b"{") {
+            return Err(InvalidArguments);
+        }
+        let input: CalendarFindSlotsInput =
+            serde_json::from_slice(raw).map_err(|_| InvalidArguments)?;
+        let range = validate_calendar_selection(
+            input.start,
+            input.end,
+            input.timezone,
+            input.calendar_ids,
+        )?;
+        if !(1..=1440).contains(&input.duration_minutes)
+            || !(1..=1440).contains(&input.interval_minutes)
+            || !(0..=1440).contains(&input.buffer_before_minutes)
+            || !(0..=1440).contains(&input.buffer_after_minutes)
+            || !(1..=7).contains(&input.working_hours.len())
+        {
+            return Err(InvalidArguments);
+        }
+        let mut weekdays = 0i64;
+        for hours in &input.working_hours {
+            if !(1..=7).contains(&hours.weekday)
+                || !(0..=1439).contains(&hours.start_minute)
+                || !(1..=1440).contains(&hours.end_minute)
+                || hours.end_minute <= hours.start_minute
+            {
+                return Err(InvalidArguments);
             }
-        };
-        Ok(Some(CalendarFreeBusyArguments {
-            start: input.start,
-            end: input.end,
-            calendars,
-            timezone: input.timezone,
+            let bit = 1i64 << (hours.weekday - 1);
+            if (weekdays & bit) != 0 {
+                return Err(InvalidArguments);
+            }
+            weekdays |= bit;
+        }
+        Ok(Some(CalendarFindSlotsArguments {
+            range,
+            duration_minutes: input.duration_minutes,
+            interval_minutes: input.interval_minutes,
+            buffer_before_minutes: input.buffer_before_minutes,
+            buffer_after_minutes: input.buffer_after_minutes,
+            working_hours: input.working_hours,
         }))
     }
 

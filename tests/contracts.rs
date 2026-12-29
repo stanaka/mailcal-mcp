@@ -22,6 +22,7 @@ const LISTS: [&str; 3] = [MAIL, CAL, IDENTITIES];
 const MAIL_GET: &str = "mail_get";
 const MAIL_SEARCH: &str = "mail_search";
 const CAL_SEARCH: &str = "calendar_search_events";
+const SLOTS: &str = "calendar_find_slots";
 const CAL_FREE_BUSY: &str = "calendar_free_busy";
 const CALENDAR_GET_EVENT: &str = "calendar_get_event";
 
@@ -32,6 +33,7 @@ fn current_lookup_precedes_parsing() {
         (IDENTITIES, false),
         (CAL, true),
         (CAL_FREE_BUSY, true),
+        (SLOTS, true),
         ("mail_list_folders ", true),
     ] {
         let current = Capabilities {
@@ -50,7 +52,7 @@ fn current_lookup_precedes_parsing() {
     for tool in ALL.list().filter(|t| !LISTS.contains(&t.name)) {
         if matches!(
             tool.name,
-            MAIL_GET | MAIL_SEARCH | CALENDAR_GET_EVENT | CAL_SEARCH | CAL_FREE_BUSY
+            MAIL_GET | MAIL_SEARCH | CALENDAR_GET_EVENT | CAL_SEARCH | CAL_FREE_BUSY | SLOTS
         ) {
             assert!(ALL.input_schema(tool.name).unwrap().is_some());
         } else {
@@ -2350,4 +2352,202 @@ fn calendar_free_busy_result_validates_and_budgets_complete_intervals() {
     // Reject excessive counts before inspecting even the first interval.
     max[0].end = 0;
     assert_eq!(render(&max, 0), Err(LimitExceeded));
+}
+
+fn slot_request() -> serde_json::Value {
+    json!({
+        "start":0,"end":86400,"duration_minutes":30,"interval_minutes":15,
+        "buffer_before_minutes":0,"buffer_after_minutes":10,
+        "working_hours":[{"weekday":4,"start_minute":540,"end_minute":1020}]
+    })
+}
+
+#[test]
+fn slot_schema_and_decoder_require_current_calendar_access() {
+    let cal = Capabilities {
+        calendar: true,
+        ..Capabilities::default()
+    };
+    for name in [SLOTS, "calendar_find_slots "] {
+        let caps = if name == SLOTS {
+            Capabilities {
+                calendar: false,
+                ..ALL
+            }
+        } else {
+            ALL
+        };
+        assert_eq!(caps.input_schema(name), Err(ToolUnavailable));
+        assert!(matches!(
+            caps.decode_calendar_find_slots(name, b"bad"),
+            Err(ToolUnavailable)
+        ));
+    }
+    assert!(matches!(
+        cal.decode_calendar_find_slots(CAL_FREE_BUSY, b"bad"),
+        Ok(None)
+    ));
+    let schema = cal.input_schema(SLOTS).unwrap().unwrap();
+    let fields = &schema["properties"];
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(fields.as_object().unwrap().len(), 9);
+    let base = cal.input_schema(CAL_FREE_BUSY).unwrap().unwrap();
+    for key in ["start", "end", "timezone", "calendar_ids"] {
+        assert_eq!(fields[key], base["properties"][key]);
+    }
+    let integer = |min: i64, max: i64| json!({"type":"integer","minimum":min,"maximum":max});
+    for key in ["duration_minutes", "interval_minutes"] {
+        assert_eq!(fields[key], integer(1, 1440));
+    }
+    for key in ["buffer_before_minutes", "buffer_after_minutes"] {
+        assert_eq!(fields[key], integer(0, 1440));
+    }
+    let hours = &fields["working_hours"];
+    assert_eq!(
+        hours["items"]["required"],
+        json!(["weekday", "start_minute", "end_minute"])
+    );
+    assert_eq!(
+        hours["items"]["properties"],
+        json!({"weekday":integer(1,7),"start_minute":integer(0,1439),"end_minute":integer(1,1440)})
+    );
+    assert_eq!(hours["minItems"], 1);
+    assert_eq!(hours["maxItems"], 7);
+    assert_eq!(hours["items"]["additionalProperties"], false);
+    let mut request = slot_request();
+    let required = schema["required"].as_array().unwrap();
+    assert_eq!(required.len(), 7);
+    for key in request.as_object().unwrap().keys() {
+        assert!(required.contains(&json!(key)));
+        let mut missing = request.clone();
+        missing.as_object_mut().unwrap().remove(key);
+        reject_slot(&missing.to_string());
+    }
+    let args = cal
+        .decode_calendar_find_slots(SLOTS, format!("  {request}").as_bytes())
+        .unwrap()
+        .unwrap();
+    assert!(args.range.calendars.is_none() && args.range.timezone.is_none());
+    assert_eq!(
+        (
+            args.duration_minutes,
+            args.interval_minutes,
+            args.buffer_before_minutes,
+            args.buffer_after_minutes
+        ),
+        (30, 15, 0, 10)
+    );
+    request["calendar_ids"] = json!(["v1.calendar.01"]);
+    request["timezone"] = json!("Etc/UTC");
+    request["working_hours"] = json!((1..=7)
+        .map(|day| json!({"weekday":day,"start_minute":0,"end_minute":1440}))
+        .collect::<Vec<_>>());
+    let mut bytes = serde_json::to_vec(&request).unwrap();
+    bytes.resize(65536, b' ');
+    let args = cal
+        .decode_calendar_find_slots(SLOTS, &bytes)
+        .unwrap()
+        .unwrap();
+    assert_eq!(args.range.calendars.unwrap()[0].as_bytes(), &[1]);
+    assert_eq!(args.range.timezone.as_deref(), Some("Etc/UTC"));
+    assert_eq!(args.working_hours.len(), 7);
+    let last = &args.working_hours[6];
+    assert_eq!(
+        (last.weekday, last.start_minute, last.end_minute),
+        (7, 0, 1440)
+    );
+    bytes.push(b' ');
+    assert!(matches!(
+        cal.decode_calendar_find_slots(SLOTS, &bytes),
+        Err(InvalidArguments)
+    ));
+}
+
+fn reject_slot(raw: &str) {
+    let err = ALL
+        .decode_calendar_find_slots(SLOTS, raw.as_bytes())
+        .err()
+        .unwrap();
+    assert_eq!(err, InvalidArguments);
+    redaction::check_diagnostics(format!("{err:?} {err}").as_bytes()).unwrap();
+}
+
+#[test]
+fn slots_require_strict_objects_and_bounded_constraints() {
+    for key in ["weekday", "start_minute", "end_minute"] {
+        for value in [json!(null), json!(1.5)] {
+            let mut request = slot_request();
+            request["working_hours"][0][key] = value;
+            reject_slot(&request.to_string());
+        }
+    }
+    let raw = slot_request().to_string();
+    reject_slot(&raw.replace("\"weekday\":4", "\"weekday\":4,\"weekday\":5"));
+    reject_slot(&raw.replace("\"start\":0", "\"start\":0,\"start\":1"));
+    reject_slot("[]");
+    for (key, value) in [
+        ("timezone", json!(null)),
+        ("timezone", json!("../UTC")),
+        ("end", json!(0)),
+        ("calendar_ids", json!([])),
+        ("calendar_ids", json!(["v1.calendar.01", "v1.calendar.01"])),
+        ("calendar_ids", json!([redaction::markers::CALENDAR])),
+        ("page_size", json!(1)),
+        ("calendar_ids", json!(null)),
+        ("working_hours", json!(null)),
+        ("working_hours", json!([null])),
+        (
+            "working_hours",
+            json!(vec![slot_request()["working_hours"][0].clone(); 8]),
+        ),
+        ("working_hours", json!([])),
+        ("working_hours", json!([[4, 540, 1020]])),
+        ("working_hours", json!([{"weekday":1,"start_minute":0}])),
+        (
+            "working_hours",
+            json!([{"weekday":1,"start_minute":0,"end_minute":1,"extra":1}]),
+        ),
+    ] {
+        let mut req = slot_request();
+        req[key] = value;
+        reject_slot(&req.to_string());
+    }
+    let mut req = slot_request();
+    req["working_hours"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"weekday":4,"start_minute":0,"end_minute":1}));
+    reject_slot(&req.to_string());
+    for (key, value) in [
+        ("weekday", 0),
+        ("weekday", 8),
+        ("start_minute", -1),
+        ("start_minute", 1020),
+        ("end_minute", 539),
+        ("end_minute", 1441),
+    ] {
+        let mut req = slot_request();
+        req["working_hours"][0][key] = json!(value);
+        reject_slot(&req.to_string());
+    }
+    for key in [
+        "duration_minutes",
+        "interval_minutes",
+        "buffer_before_minutes",
+        "buffer_after_minutes",
+    ] {
+        let min = i32::from(!key.starts_with("buffer"));
+        let mut req = slot_request();
+        for value in [min, 1440] {
+            req[key] = json!(value);
+            assert!(ALL
+                .decode_calendar_find_slots(SLOTS, req.to_string().as_bytes())
+                .unwrap()
+                .is_some());
+        }
+        for value in [json!(min - 1), json!(1441), json!(1.5), json!(null)] {
+            req[key] = value;
+            reject_slot(&req.to_string());
+        }
+    }
 }
