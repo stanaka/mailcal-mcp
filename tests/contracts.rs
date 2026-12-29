@@ -532,6 +532,7 @@ fn output_schema_gates_current_lookup_and_omits_unsupported_tools() {
         (MAIL_SEARCH, false),
         (CALENDAR_GET_EVENT, true),
         (CAL_SEARCH, true),
+        (CAL_FREE_BUSY, true),
         (CAL, true),
         ("mail_list_folders ", true),
         ("mail_get ", true),
@@ -558,6 +559,7 @@ fn output_schema_gates_current_lookup_and_omits_unsupported_tools() {
             && t.name != MAIL_SEARCH
             && t.name != CALENDAR_GET_EVENT
             && t.name != CAL_SEARCH
+            && t.name != CAL_FREE_BUSY
     }) {
         assert_eq!(ALL.output_schema(tool.name), Ok(None));
     }
@@ -2162,4 +2164,190 @@ fn calendar_free_busy_rejects_malformed_or_duplicate_calendar_ids_without_echoin
         let unknown = json!({"start":0,"end":1,(marker):true}).to_string();
         reject_calendar_free_busy(unknown.as_bytes());
     }
+}
+
+#[test]
+fn calendar_free_busy_output_schema_is_closed_and_unpaged() {
+    let calendar = Capabilities {
+        calendar: true,
+        ..Capabilities::default()
+    };
+    let instant = json!({"type": "integer", "minimum": i64::MIN, "maximum": i64::MAX});
+    let schema = calendar.output_schema(CAL_FREE_BUSY).unwrap().unwrap();
+    assert_eq!(
+        schema,
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["busy"],
+            "properties": {
+                "busy": {
+                    "type": "array",
+                    "maxItems": 100,
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["start", "end"],
+                        "properties": {
+                            "start": instant.clone(),
+                            "end": instant
+                        }
+                    }
+                }
+            }
+        })
+    );
+    assert_eq!(
+        Capabilities::default().output_schema(CAL_FREE_BUSY),
+        Err(ToolUnavailable)
+    );
+}
+
+#[test]
+fn calendar_free_busy_result_validates_and_budgets_complete_intervals() {
+    use mcp::contracts::{BusyCoverage, BusyInterval, CalendarFreeBusyArguments};
+    use mcp::limits::{MAX_RESPONSE_BYTES, MAX_RESULTS};
+
+    let calendar = Capabilities {
+        calendar: true,
+        ..Capabilities::default()
+    };
+    let args = calendar
+        .decode_calendar_free_busy(CAL_FREE_BUSY, br#"{"start":0,"end":1000}"#)
+        .unwrap()
+        .unwrap();
+    let disabled = Capabilities {
+        mail: true,
+        calendar: false,
+        ..ALL
+    };
+    let invalid_args = CalendarFreeBusyArguments {
+        start: 1,
+        end: 0,
+        calendars: None,
+        timezone: None,
+    };
+    assert_eq!(
+        disabled
+            .calendar_free_busy_result(&invalid_args, BusyCoverage::Complete(&[]), usize::MAX)
+            .err(),
+        Some(ToolUnavailable)
+    );
+    assert_eq!(
+        calendar
+            .calendar_free_busy_result(&invalid_args, BusyCoverage::Complete(&[]), 0)
+            .err(),
+        Some(InvalidArguments)
+    );
+    assert_eq!(
+        calendar
+            .calendar_free_busy_result(&args, BusyCoverage::Incomplete, 0)
+            .err(),
+        Some(ResourceUnavailable)
+    );
+
+    for (start, end, timezone) in [
+        (0, 1, Some("../UTC".to_owned())),
+        (0, 31_622_401, None),
+        (i64::MIN, i64::MAX, None),
+    ] {
+        let bad = CalendarFreeBusyArguments {
+            start,
+            end,
+            timezone,
+            calendars: None,
+        };
+        assert_eq!(
+            calendar
+                .calendar_free_busy_result(&bad, BusyCoverage::Incomplete, usize::MAX)
+                .err(),
+            Some(InvalidArguments)
+        );
+    }
+    assert_eq!(
+        calendar
+            .calendar_free_busy_result(&args, BusyCoverage::Incomplete, usize::MAX)
+            .err(),
+        Some(ResourceUnavailable)
+    );
+    for start in [i64::MIN, -1, i64::MAX - 1] {
+        let end = start + 1;
+        let range = CalendarFreeBusyArguments {
+            start,
+            end,
+            calendars: None,
+            timezone: None,
+        };
+        let busy = [BusyInterval { start, end }];
+        let result = calendar
+            .calendar_free_busy_result(&range, BusyCoverage::Complete(&busy), 0)
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(result).unwrap(),
+            json!({"busy":[{"start":start,"end":end}]})
+        );
+    }
+
+    let render = |intervals: &[BusyInterval], outer| {
+        calendar
+            .calendar_free_busy_result(&args, BusyCoverage::Complete(intervals), outer)
+            .map(|result| serde_json::to_vec(&result).unwrap())
+    };
+    let empty = render(&[], 0).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&empty).unwrap(),
+        json!({"busy": []})
+    );
+
+    let rows = [
+        BusyInterval { start: 0, end: 1 },
+        BusyInterval {
+            start: 2,
+            end: 1000,
+        },
+    ];
+    let bytes = render(&rows, 0).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+        json!({"busy": [{"start": 0, "end": 1}, {"start": 2, "end": 1000}]})
+    );
+    let outer = MAX_RESPONSE_BYTES - bytes.len();
+    assert_eq!(render(&rows, outer).unwrap(), bytes);
+    assert_eq!(render(&rows, outer + 1), Err(LimitExceeded));
+    assert_eq!(render(&rows, usize::MAX), Err(LimitExceeded));
+
+    let invalid = |intervals: &[BusyInterval]| {
+        assert_eq!(render(intervals, 0), Err(InvalidArguments));
+    };
+    invalid(&[BusyInterval { start: 1, end: 1 }]);
+    invalid(&[BusyInterval { start: 2, end: 1 }]);
+    invalid(&[BusyInterval { start: -1, end: 1 }]);
+    invalid(&[BusyInterval {
+        start: 999,
+        end: 1001,
+    }]);
+    invalid(&[
+        BusyInterval { start: 0, end: 1 },
+        BusyInterval { start: 1, end: 2 },
+    ]);
+    invalid(&[
+        BusyInterval { start: 0, end: 2 },
+        BusyInterval { start: 1, end: 3 },
+    ]);
+    invalid(&[
+        BusyInterval { start: 2, end: 3 },
+        BusyInterval { start: 0, end: 1 },
+    ]);
+
+    let mut max: Vec<_> = (0..=MAX_RESULTS)
+        .map(|i| BusyInterval {
+            start: 2 * i as i64,
+            end: 2 * i as i64 + 1,
+        })
+        .collect();
+    assert!(render(&max[..MAX_RESULTS], 0).is_ok());
+    assert_eq!(render(&max, 0), Err(LimitExceeded));
+    // Reject excessive counts before inspecting even the first interval.
+    max[0].end = 0;
+    assert_eq!(render(&max, 0), Err(LimitExceeded));
 }

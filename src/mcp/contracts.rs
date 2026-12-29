@@ -316,6 +316,29 @@ fn calendar_free_busy_schema() -> Value {
     })
 }
 
+fn calendar_free_busy_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["busy"],
+        "properties": {
+            "busy": {
+                "type": "array",
+                "maxItems": MAX_RESULTS,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["start", "end"],
+                    "properties": {
+                        "start": instant_schema(),
+                        "end": instant_schema()
+                    }
+                }
+            }
+        }
+    })
+}
+
 // Syntax only. Never use a supplied zone name as a filesystem path.
 fn valid_zone_name(zone: &str) -> bool {
     zone.len() <= MAX_ZONE
@@ -445,6 +468,10 @@ impl Capabilities {
         if name == "calendar_get_event" {
             self.lookup(name).ok_or(ToolError::ToolUnavailable)?;
             return Ok(Some(event_schema()));
+        }
+        if name == "calendar_free_busy" {
+            self.lookup(name).ok_or(ToolError::ToolUnavailable)?;
+            return Ok(Some(calendar_free_busy_output_schema()));
         }
         let item = match self.list_kind(name)? {
             Some(ResourceKind::Folder) => named_item(FOLDER_PATTERN),
@@ -675,6 +702,37 @@ impl Capabilities {
         validate_event_time(&content.time)?;
         bounded_result(EventResult(content), outer_bytes)
     }
+
+    /// Validate and budget an authorized free/busy result.
+    pub fn calendar_free_busy_result<'a>(
+        self,
+        args: &CalendarFreeBusyArguments,
+        coverage: BusyCoverage<'a>,
+        outer_bytes: usize,
+    ) -> Result<CalendarFreeBusyResult<'a>, ToolError> {
+        self.lookup("calendar_free_busy")
+            .ok_or(ToolError::ToolUnavailable)?;
+        validate_calendar_time(args.start, args.end, args.timezone.as_deref())?;
+        let intervals = match coverage {
+            BusyCoverage::Complete(intervals) => intervals,
+            BusyCoverage::Incomplete => return Err(ToolError::ResourceUnavailable),
+        };
+        if intervals.len() > MAX_RESULTS {
+            return Err(ToolError::LimitExceeded);
+        }
+        let mut previous_end = None;
+        for interval in intervals {
+            if interval.start >= interval.end
+                || interval.start < args.start
+                || interval.end > args.end
+                || previous_end.is_some_and(|end| interval.start <= end)
+            {
+                return Err(InvalidArguments);
+            }
+            previous_end = Some(interval.end);
+        }
+        bounded_result(CalendarFreeBusyResult { busy: intervals }, outer_bytes)
+    }
 }
 
 fn bounded_result<T: Serialize>(result: T, outer_bytes: usize) -> Result<T, ToolError> {
@@ -737,6 +795,22 @@ pub struct EventContent<'a> {
 #[derive(Serialize)]
 #[serde(transparent)]
 pub struct EventResult<'a>(EventContent<'a>);
+
+#[derive(Serialize)]
+pub struct BusyInterval {
+    pub start: i64,
+    pub end: i64,
+}
+
+#[derive(Serialize)]
+pub struct CalendarFreeBusyResult<'a> {
+    busy: &'a [BusyInterval],
+}
+
+pub enum BusyCoverage<'a> {
+    Complete(&'a [BusyInterval]),
+    Incomplete,
+}
 
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

@@ -97,6 +97,22 @@ time and occurrence policy. Reject an empty selection, an out-of-policy
 range or incomplete coverage, including denied or unavailable calendars
 and truncated data. Never infer free time from missing data.
 
+## Calendar free/busy results
+
+Call `Capabilities::calendar_free_busy_result` with the decoded request,
+coverage and the byte count reserved for the transport envelope. Only
+`BusyCoverage::Complete` can produce a result. For example,
+`{"busy":[{"start":60,"end":120}]}` represents one busy minute in Unix
+seconds. An empty array means the entire requested range was checked
+and no busy time was found. Results contain no event details or IDs.
+
+The #13 handler must clip intervals to the request and merge overlapping
+or adjacent intervals across all selected calendars. Supply positive,
+sorted, strictly separated half-open intervals. Incomplete coverage returns
+`ResourceUnavailable`. More than 100 merged intervals or a response over
+256 KiB including the envelope returns `LimitExceeded`. Never truncate or
+paginate availability. Request a shorter range if the result is too large.
+
 ## Calendar event retrieval arguments
 
 Pass the original JSON object bytes to `Capabilities::decode_calendar_get_event`
