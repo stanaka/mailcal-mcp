@@ -22,6 +22,7 @@ const LISTS: [&str; 3] = [MAIL, CAL, IDENTITIES];
 const MAIL_GET: &str = "mail_get";
 const MAIL_SEARCH: &str = "mail_search";
 const CAL_SEARCH: &str = "calendar_search_events";
+const CAL_FREE_BUSY: &str = "calendar_free_busy";
 const CALENDAR_GET_EVENT: &str = "calendar_get_event";
 
 #[test]
@@ -30,6 +31,7 @@ fn current_lookup_precedes_parsing() {
         (MAIL, false),
         (IDENTITIES, false),
         (CAL, true),
+        (CAL_FREE_BUSY, true),
         ("mail_list_folders ", true),
     ] {
         let current = Capabilities {
@@ -48,7 +50,7 @@ fn current_lookup_precedes_parsing() {
     for tool in ALL.list().filter(|t| !LISTS.contains(&t.name)) {
         if matches!(
             tool.name,
-            MAIL_GET | MAIL_SEARCH | CALENDAR_GET_EVENT | CAL_SEARCH
+            MAIL_GET | MAIL_SEARCH | CALENDAR_GET_EVENT | CAL_SEARCH | CAL_FREE_BUSY
         ) {
             assert!(ALL.input_schema(tool.name).unwrap().is_some());
         } else {
@@ -1917,4 +1919,247 @@ fn calendar_search_checks_all_candidates_including_lookahead() {
         Some(LimitExceeded)
     );
     assert_eq!(error(&[first(), row(), row()]), Some(LimitExceeded));
+}
+
+fn reject_calendar_free_busy(raw: &[u8]) {
+    let error = ALL
+        .decode_calendar_free_busy(CAL_FREE_BUSY, raw)
+        .err()
+        .unwrap();
+    assert_eq!(error, InvalidArguments);
+    redaction::check_diagnostics(format!("{error:?} {error}").as_bytes()).unwrap();
+}
+
+#[test]
+fn calendar_free_busy_contract_is_calendar_only_and_shares_schema() {
+    let calendar = Capabilities {
+        calendar: true,
+        ..Capabilities::default()
+    };
+    let schema = ALL.input_schema(CAL_FREE_BUSY).unwrap().unwrap();
+    assert_eq!(
+        calendar.input_schema(CAL_FREE_BUSY).unwrap().unwrap(),
+        schema
+    );
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(schema["required"], json!(["start", "end"]));
+    let fields = &schema["properties"];
+    assert_eq!(fields.as_object().unwrap().len(), 4);
+    let search = calendar.input_schema(CAL_SEARCH).unwrap().unwrap();
+    for key in ["start", "end", "timezone"] {
+        assert_eq!(fields[key], search["properties"][key]);
+    }
+    let raw = br#"{"start":0,"end":1,"timezone":"GMT+0"}"#;
+    assert!(calendar
+        .decode_calendar_search_events(CAL_SEARCH, raw)
+        .unwrap()
+        .is_some());
+    assert!(calendar
+        .decode_calendar_free_busy(CAL_FREE_BUSY, raw)
+        .unwrap()
+        .is_some());
+    let calendar_id = calendar.output_schema(CAL).unwrap().unwrap()["properties"]["items"]["items"]
+        ["properties"]["id"]
+        .clone();
+    assert_eq!(
+        fields["calendar_ids"],
+        json!({
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 16,
+            "uniqueItems": true,
+            "items": calendar_id
+        })
+    );
+    assert!(fields.get("page_size").is_none());
+    assert!(fields.get("cursor").is_none());
+    for (caps, name) in [
+        (Capabilities::default(), CAL_FREE_BUSY),
+        (
+            Capabilities {
+                mail: true,
+                calendar: false,
+                ..ALL
+            },
+            CAL_FREE_BUSY,
+        ),
+        (ALL, "calendar_free_busy "),
+        (ALL, "unknown"),
+    ] {
+        assert_eq!(caps.input_schema(name), Err(ToolUnavailable));
+        assert!(matches!(
+            caps.decode_calendar_free_busy(name, b"bad"),
+            Err(ToolUnavailable)
+        ));
+    }
+    for name in ALL.list().map(|t| t.name).filter(|n| *n != CAL_FREE_BUSY) {
+        assert!(matches!(
+            ALL.decode_calendar_free_busy(name, b"not json"),
+            Ok(None)
+        ));
+    }
+    let args = calendar
+        .decode_calendar_free_busy(CAL_FREE_BUSY, br#"{"start":-1,"end":0}"#)
+        .unwrap()
+        .unwrap();
+    assert_eq!((args.start, args.end), (-1, 0));
+    assert!(args.calendars.is_none());
+    assert!(args.timezone.is_none());
+}
+
+#[test]
+fn calendar_free_busy_decodes_bounded_ranges_calendar_ids_and_max_bytes() {
+    let calendar = Capabilities {
+        calendar: true,
+        ..Capabilities::default()
+    };
+    let max_span: i64 = 366 * 86400;
+    let boundary = serde_json::to_vec(&json!({
+        "start": i64::MAX - max_span,
+        "end": i64::MAX
+    }))
+    .unwrap();
+    let args = calendar
+        .decode_calendar_free_busy(CAL_FREE_BUSY, &boundary)
+        .unwrap()
+        .unwrap();
+    assert_eq!((args.start, args.end), (i64::MAX - max_span, i64::MAX));
+
+    let zone = "a".repeat(255);
+    let single = json!({
+        "start": i64::MIN, "end": i64::MIN + 1,
+        "calendar_ids": [format!("v1.calendar.{}", "01".repeat(1024))],
+        "timezone": zone
+    });
+    let args = calendar
+        .decode_calendar_free_busy(CAL_FREE_BUSY, format!(" \n{single}").as_bytes())
+        .unwrap()
+        .unwrap();
+    assert_eq!(args.timezone, Some(zone));
+    let keys = args.calendars.unwrap();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0].as_bytes(), &[1; 1024]);
+    reject_calendar_free_busy(br#"{"start":1,"end":-9223372036854775808}"#);
+
+    let ids: Vec<_> = (0..16).map(|i| format!("v1.calendar.{i:02x}")).collect();
+    let input = json!({
+        "start": 0,
+        "end": max_span,
+        "calendar_ids": ids,
+        "timezone": "America/Argentina/Buenos_Aires"
+    });
+    let mut raw = serde_json::to_vec(&input).unwrap();
+    raw.resize(65536, b' ');
+    let args = calendar
+        .decode_calendar_free_busy(CAL_FREE_BUSY, &raw)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        args.timezone.as_deref(),
+        Some("America/Argentina/Buenos_Aires")
+    );
+    let keys = args.calendars.unwrap();
+    assert_eq!(keys.len(), 16);
+    for (i, key) in keys.iter().enumerate() {
+        assert_eq!(key.as_bytes(), &[i as u8]);
+    }
+    raw.push(b' ');
+    assert!(matches!(
+        calendar.decode_calendar_free_busy(CAL_FREE_BUSY, &raw),
+        Err(InvalidArguments)
+    ));
+}
+
+#[test]
+fn calendar_free_busy_rejects_invalid_ranges_strict_input_and_nulls() {
+    for raw in [
+        "",
+        "{",
+        "{}{}",
+        "[]",
+        "null",
+        r#""text""#,
+        r#"{"start":0}"#,
+        r#"{"end":1}"#,
+        r#"{"start":0,"end":0}"#,
+        r#"{"start":1,"end":0}"#,
+        r#"{"start":0,"end":31622401}"#,
+        r#"{"start":-9223372036854775808,"end":9223372036854775807}"#,
+        r#"{"start":9223372036854775808,"end":9223372036854775809}"#,
+        r#"{"start":-9223372036854775809,"end":-9223372036854775808}"#,
+        r#"{"start":0.0,"end":1}"#,
+        r#"{"start":0,"end":1.0}"#,
+        r#"{"start":"0","end":1}"#,
+        r#"{"start":null,"end":1}"#,
+        r#"{"start":0,"end":null}"#,
+        r#"{"start":0,"end":1,"calendar_ids":null}"#,
+        r#"{"start":0,"end":1,"timezone":null}"#,
+        r#"{"start":0,"end":1,"page_size":1}"#,
+        r#"{"start":0,"end":1,"cursor":null}"#,
+        r#"{"start":0,"end":1,"calendar_id":"v1.calendar.00"}"#,
+        r#"{"start":0,"\u0073tart":1,"end":1}"#,
+        r#"{"start":0,"end":1,"timezone":"UTC","\u0074imezone":"Etc/UTC"}"#,
+    ] {
+        reject_calendar_free_busy(raw.as_bytes());
+    }
+    reject_calendar_free_busy(b"{\"start\":0,\"end\":1,\"timezone\":\"\xff\"}");
+    for zone in [
+        "",
+        "/UTC",
+        "Etc/",
+        "Etc//GMT",
+        "../UTC",
+        "Etc/-1",
+        "UTC\n",
+        "東京",
+        &"a".repeat(256),
+    ] {
+        let raw = json!({"start":0,"end":1,"timezone":zone}).to_string();
+        reject_calendar_free_busy(raw.as_bytes());
+    }
+}
+
+#[test]
+fn calendar_free_busy_rejects_malformed_or_duplicate_calendar_ids_without_echoing_private_data() {
+    let reject_ids = |ids: serde_json::Value| {
+        let raw = json!({"start": 0, "end": 1, "calendar_ids": ids}).to_string();
+        reject_calendar_free_busy(raw.as_bytes());
+    };
+    for ids in [
+        json!([]),
+        json!("v1.calendar.00"),
+        json!({"id": "v1.calendar.00"}),
+        json!([1]),
+        json!([null]),
+        json!([true]),
+        json!(["v1.calendar.00", "v1.calendar.00"]),
+        json!(["v1.calendar.00", "v1.calendar.01", "v1.calendar.00"]),
+        json!(["v1.event.00"]),
+        json!(["v1.folder.00"]),
+        json!(["v1.message.00"]),
+        json!(["v1.identity.00"]),
+        json!(["v2.calendar.00"]),
+        json!(["v1.calendar."]),
+        json!(["v1.calendar.0"]),
+        json!(["v1.calendar.000"]),
+        json!(["v1.calendar.0A"]),
+        json!(["v1.calendar.00\n"]),
+        json!(["v1.calendar.00 "]),
+        json!([format!("v1.calendar.{}", "00".repeat(1025))]),
+    ] {
+        reject_ids(ids);
+    }
+    let too_many: Vec<_> = (0..17).map(|i| format!("v1.calendar.{i:02x}")).collect();
+    reject_ids(json!(too_many));
+    reject_calendar_free_busy(
+        br#"{"start":0,"end":1,"calendar_ids":["v1.calendar.00","v1.calendar.\u0030\u0030"]}"#,
+    );
+    reject_calendar_free_busy(b"{\"start\":0,\"end\":1,\"calendar_ids\":[\"\xff\"]}");
+    for &(_, marker) in redaction::markers::ALL {
+        reject_ids(json!([marker]));
+        let zone = json!({"start":0,"end":1,"timezone":format!("../{marker}")}).to_string();
+        reject_calendar_free_busy(zone.as_bytes());
+        let unknown = json!({"start":0,"end":1,(marker):true}).to_string();
+        reject_calendar_free_busy(unknown.as_bytes());
+    }
 }

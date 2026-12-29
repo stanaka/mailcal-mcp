@@ -35,6 +35,13 @@ pub struct CalendarSearchArguments {
     pub page: ListArguments,
 }
 
+pub struct CalendarFreeBusyArguments {
+    pub start: i64,
+    pub end: i64,
+    pub calendars: Option<Vec<UntrustedKey>>,
+    pub timezone: Option<String>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CalendarSearchInput {
@@ -48,6 +55,17 @@ struct CalendarSearchInput {
     page_size: Option<i64>,
     #[serde(default, deserialize_with = "present")]
     cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CalendarFreeBusyInput {
+    start: i64,
+    end: i64,
+    #[serde(default, deserialize_with = "present")]
+    calendar_ids: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present")]
+    timezone: Option<String>,
 }
 
 pub struct MailSearchArguments {
@@ -248,23 +266,52 @@ fn search_text_schema() -> Value {
 
 const MAX_SEARCH_SECONDS: i64 = 366 * 86400;
 const MAX_ZONE: usize = 255;
+const MAX_FREE_BUSY_BYTES: usize = 65_536;
+const MAX_FREE_BUSY_CALENDARS: usize = 16;
+
+fn instant_schema() -> Value {
+    json!({"type":"integer", "minimum":i64::MIN, "maximum":i64::MAX})
+}
+
+fn timezone_schema() -> Value {
+    json!({
+        "type":"string","minLength":1,"maxLength":MAX_ZONE,
+        "pattern": "^[A-Za-z0-9_][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_][A-Za-z0-9_+-]*)*$"
+    })
+}
 
 fn calendar_search_schema() -> Value {
-    let instant = json!({"type":"integer", "minimum":i64::MIN, "maximum":i64::MAX});
     json!({
         "type": "object",
         "additionalProperties": false,
         "required": ["start", "end"],
         "properties": {
-            "start": instant,
-            "end": instant,
+            "start": instant_schema(),
+            "end": instant_schema(),
             "calendar_id": {"type":"string","pattern":CALENDAR_PATTERN},
-            "timezone": {
-                "type":"string","minLength":1,"maxLength":MAX_ZONE,
-                "pattern": "^[A-Za-z0-9_][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_][A-Za-z0-9_+-]*)*$"
-            },
+            "timezone": timezone_schema(),
             "page_size": page_size_schema(),
             "cursor": cursor_schema()
+        }
+    })
+}
+
+fn calendar_free_busy_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["start", "end"],
+        "properties": {
+            "start": instant_schema(),
+            "end": instant_schema(),
+            "calendar_ids": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": MAX_FREE_BUSY_CALENDARS,
+                "uniqueItems": true,
+                "items": {"type":"string","pattern":CALENDAR_PATTERN}
+            },
+            "timezone": timezone_schema()
         }
     })
 }
@@ -279,6 +326,16 @@ fn valid_zone_name(zone: &str) -> bool {
                 .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
                 && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-'))
         })
+}
+
+fn validate_calendar_time(start: i64, end: i64, timezone: Option<&str>) -> Result<(), ToolError> {
+    let span = end.checked_sub(start).ok_or(InvalidArguments)?;
+    if !(1..=MAX_SEARCH_SECONDS).contains(&span)
+        || timezone.is_some_and(|zone| !valid_zone_name(zone))
+    {
+        return Err(InvalidArguments);
+    }
+    Ok(())
 }
 
 fn mail_search_schema() -> Value {
@@ -348,6 +405,10 @@ impl Capabilities {
         if name == "calendar_search_events" {
             self.lookup(name).ok_or(ToolError::ToolUnavailable)?;
             return Ok(Some(calendar_search_schema()));
+        }
+        if name == "calendar_free_busy" {
+            self.lookup(name).ok_or(ToolError::ToolUnavailable)?;
+            return Ok(Some(calendar_free_busy_schema()));
         }
         if name == "mail_search" {
             self.lookup(name).ok_or(ToolError::ToolUnavailable)?;
@@ -485,15 +546,7 @@ impl Capabilities {
         }
         let input: CalendarSearchInput =
             serde_json::from_slice(raw).map_err(|_| InvalidArguments)?;
-        let span = input.end.checked_sub(input.start).ok_or(InvalidArguments)?;
-        if !(1..=MAX_SEARCH_SECONDS).contains(&span)
-            || input
-                .timezone
-                .as_deref()
-                .is_some_and(|z| !valid_zone_name(z))
-        {
-            return Err(InvalidArguments);
-        }
+        validate_calendar_time(input.start, input.end, input.timezone.as_deref())?;
         let calendar = input
             .calendar_id
             .as_deref()
@@ -505,6 +558,46 @@ impl Capabilities {
             calendar,
             timezone: input.timezone,
             page: ListArguments::new(input.page_size, input.cursor)?,
+        }))
+    }
+
+    pub fn decode_calendar_free_busy(
+        self,
+        name: &str,
+        raw: &[u8],
+    ) -> Result<Option<CalendarFreeBusyArguments>, ToolError> {
+        self.lookup(name).ok_or(ToolError::ToolUnavailable)?;
+        if name != "calendar_free_busy" {
+            return Ok(None);
+        }
+        if raw.len() > MAX_FREE_BUSY_BYTES || !raw.trim_ascii_start().starts_with(b"{") {
+            return Err(InvalidArguments);
+        }
+        let input: CalendarFreeBusyInput =
+            serde_json::from_slice(raw).map_err(|_| InvalidArguments)?;
+        validate_calendar_time(input.start, input.end, input.timezone.as_deref())?;
+        let calendars = match input.calendar_ids {
+            None => None,
+            Some(ids) => {
+                if !(1..=MAX_FREE_BUSY_CALENDARS).contains(&ids.len()) {
+                    return Err(InvalidArguments);
+                }
+                let mut keys = Vec::with_capacity(ids.len());
+                for id in ids {
+                    let key = ResourceKind::Calendar.decode(&id)?;
+                    if keys.contains(&key) {
+                        return Err(InvalidArguments);
+                    }
+                    keys.push(key);
+                }
+                Some(keys)
+            }
+        };
+        Ok(Some(CalendarFreeBusyArguments {
+            start: input.start,
+            end: input.end,
+            calendars,
+            timezone: input.timezone,
         }))
     }
 

@@ -79,6 +79,24 @@ current access and policy on every page, and bind the cursor to the effective
 query including the range, zone and calendar selection. The #12 handler owns
 occurrence selection and overlap checks. The runtime handler is pending.
 
+## Calendar free/busy arguments
+
+Pass the original JSON object (at most 65,536 bytes including whitespace)
+to `Capabilities::decode_calendar_free_busy` with current capabilities.
+For example, `{"start":0,"end":86400,"calendar_ids":["v1.calendar.01"]}`
+requests one day for a single calendar. The required half-open Unix
+seconds range and optional `timezone` follow the calendar search rules,
+including the 366-day limit. Omit `calendar_ids` to request all currently
+authorized calendars or supply 1–16 distinct opaque calendar IDs.
+Empty arrays, nulls, duplicate or unknown fields and pagination arguments
+return `InvalidArguments`.
+
+The decoder checks syntax only. The pending #13 handler must resolve the
+effective IANA zone, recheck access to every requested calendar and enforce
+time and occurrence policy. Reject an empty selection, an out-of-policy
+range or incomplete coverage, including denied or unavailable calendars
+and truncated data. Never infer free time from missing data.
+
 ## Calendar event retrieval arguments
 
 Pass the original JSON object bytes to `Capabilities::decode_calendar_get_event`
