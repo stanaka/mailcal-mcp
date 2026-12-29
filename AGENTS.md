@@ -25,12 +25,16 @@ Use English for code, documentation and GitHub issues unless asked otherwise.
   at the exact origin/main commit for external disclosure before editing.
   Assign at most three writable files and five read-only files. Require
   matching focused suites. Keep verification offline and fail closed on
-  isolation errors. Never allowlist external edits or unrestricted commands.
+  isolation errors. Local rules may approve the installed
+  broker for bounded edits after coordinator inspection. Never allowlist
+  unrestricted commands.
 - For Orca child assignments, use the installed `mailcal-orca` adapter
   from the primary checkout. Follow the [child workflow](docs/testing/omp-seatbelt.md#orca-child-workspaces).
   Confirm the actual reporting mode. Review the complete proposal before
   applying its digest in the assigned child. Keep all Git publication,
-  review and cleanup decisions with the coordinator. Never dispatch raw omp.
+  review and cleanup decisions with the coordinator. Use `close-idle ID`
+  for an unused startup shell and `finish ID` after merge or verification.
+  Never dispatch raw omp.
 - For text-only assignments, resolve the installed helper from the local
   `.codex/rules/omp.rules`. Invoke that absolute path directly with one of
   `analyze`, `implement`, `test` or `document` and one literal, quoted argument
