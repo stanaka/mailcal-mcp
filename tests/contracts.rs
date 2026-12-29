@@ -21,6 +21,7 @@ const IDENTITIES: &str = "mail_list_identities";
 const LISTS: [&str; 3] = [MAIL, CAL, IDENTITIES];
 const MAIL_GET: &str = "mail_get";
 const MAIL_SEARCH: &str = "mail_search";
+const CAL_SEARCH: &str = "calendar_search_events";
 const CALENDAR_GET_EVENT: &str = "calendar_get_event";
 
 #[test]
@@ -45,7 +46,10 @@ fn current_lookup_precedes_parsing() {
         }
     }
     for tool in ALL.list().filter(|t| !LISTS.contains(&t.name)) {
-        if tool.name == MAIL_GET || tool.name == MAIL_SEARCH || tool.name == CALENDAR_GET_EVENT {
+        if matches!(
+            tool.name,
+            MAIL_GET | MAIL_SEARCH | CALENDAR_GET_EVENT | CAL_SEARCH
+        ) {
             assert!(ALL.input_schema(tool.name).unwrap().is_some());
         } else {
             assert_eq!(ALL.input_schema(tool.name), Ok(None));
@@ -1508,4 +1512,143 @@ fn event_times_keep_dates_distinct_from_instants() {
         }),
         Err(InvalidArguments)
     );
+}
+
+#[test]
+fn calendar_search_requires_current_calendar_access_before_parsing() {
+    let current = Capabilities {
+        calendar: true,
+        ..Default::default()
+    };
+    let schema = current.input_schema(CAL_SEARCH).unwrap().unwrap();
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(schema["required"], json!(["start", "end"]));
+    let fields = &schema["properties"];
+    assert_eq!(fields.as_object().unwrap().len(), 6);
+    for key in ["start", "end"] {
+        assert_eq!(
+            fields[key],
+            json!({"type":"integer","minimum":i64::MIN,"maximum":i64::MAX})
+        );
+    }
+    assert_eq!(fields["timezone"]["maxLength"], 255);
+    assert_eq!(
+        fields["calendar_id"],
+        current.output_schema(CAL).unwrap().unwrap()["properties"]["items"]["items"]["properties"]
+            ["id"]
+    );
+    for key in ["page_size", "cursor"] {
+        assert_eq!(
+            fields[key],
+            current.input_schema(CAL).unwrap().unwrap()["properties"][key]
+        );
+    }
+    for (caps, name) in [
+        (
+            Capabilities {
+                calendar: false,
+                ..ALL
+            },
+            CAL_SEARCH,
+        ),
+        (ALL, "calendar_search_events "),
+    ] {
+        assert_eq!(caps.input_schema(name), Err(ToolUnavailable));
+        assert!(matches!(
+            caps.decode_calendar_search_events(name, b"bad"),
+            Err(ToolUnavailable)
+        ));
+    }
+    assert!(matches!(
+        ALL.decode_calendar_search_events(CAL, b"bad"),
+        Ok(None)
+    ));
+    let args = current
+        .decode_calendar_search_events(CAL_SEARCH, br#"{"start":-1,"end":0}"#)
+        .unwrap()
+        .unwrap();
+    assert_eq!((args.start, args.end), (-1, 0));
+    assert!(args.calendar.is_none() && args.timezone.is_none() && args.page.cursor.is_none());
+    assert_eq!(args.page.page_size.candidate_limit(), 26);
+}
+
+#[test]
+fn calendar_search_accepts_bounded_ranges_and_combined_options() {
+    let cursor = format!("v1.00000001.{}", "a".repeat(64));
+    for zone in [
+        "UTC",
+        "America/New_York",
+        "Etc/GMT+1",
+        "America/Port-au-Prince",
+        &"a".repeat(255),
+    ] {
+        let mut raw=serde_json::to_vec(&json!({"start":0,"end":31622400,"calendar_id":"v1.calendar.00ff","timezone":zone,"page_size":100,"cursor":cursor})).unwrap();
+        raw.resize(8192, b' ');
+        let args = ALL
+            .decode_calendar_search_events(CAL_SEARCH, &raw)
+            .unwrap()
+            .unwrap();
+        assert_eq!(args.calendar.unwrap().as_bytes(), &[0, 255]);
+        assert_eq!(args.timezone.as_deref(), Some(zone));
+        assert_eq!(args.page.page_size.candidate_limit(), 101);
+        assert_eq!(args.page.cursor.as_ref(), Some(&cursor));
+        raw.push(b' ');
+        assert!(matches!(
+            ALL.decode_calendar_search_events(CAL_SEARCH, &raw),
+            Err(InvalidArguments)
+        ));
+    }
+}
+
+#[test]
+fn calendar_search_rejects_invalid_arguments_without_echoing_private_data() {
+    let reject = |raw: &str| {
+        let err = ALL
+            .decode_calendar_search_events(CAL_SEARCH, raw.as_bytes())
+            .err()
+            .unwrap();
+        assert_eq!(err, InvalidArguments);
+        redaction::check_diagnostics(format!("{err:?} {err}").as_bytes()).unwrap();
+    };
+    for raw in [
+        "[0,1]",
+        r#"{"start":0}"#,
+        r#"{"end":1}"#,
+        r#"{"start":0.5,"end":1}"#,
+        r#"{"start":0,"end":0}"#,
+        r#"{"start":1,"end":0}"#,
+        r#"{"start":0,"end":31622401}"#,
+        r#"{"start":-9223372036854775808,"end":9223372036854775807}"#,
+        r#"{"start":0,"\u0073tart":1,"end":2}"#,
+    ] {
+        reject(raw);
+    }
+    for (key, value) in [
+        ("calendar_id", json!("v1.event.00")),
+        ("calendar_id", json!(null)),
+        ("timezone", json!(null)),
+        ("page_size", json!(101)),
+        ("page_size", json!(null)),
+        ("cursor", json!("bad")),
+        ("cursor", json!(null)),
+        ("unknown", json!(redaction::markers::CALENDAR)),
+    ] {
+        reject(&json!({"start":0,"end":1,(key):value}).to_string());
+    }
+    for zone in [
+        "",
+        "/UTC",
+        "Etc/",
+        "Etc//GMT",
+        "../UTC",
+        "Etc/-1",
+        "UTC\n",
+        "東京",
+        &"a".repeat(256),
+    ] {
+        reject(&json!({"start":0,"end":1,"timezone":zone}).to_string());
+    }
+    for &(_, marker) in redaction::markers::ALL {
+        reject(&json!({"start":0,"end":1,"calendar_id":marker}).to_string());
+    }
 }
