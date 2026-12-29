@@ -21,6 +21,7 @@ const IDENTITIES: &str = "mail_list_identities";
 const LISTS: [&str; 3] = [MAIL, CAL, IDENTITIES];
 const MAIL_GET: &str = "mail_get";
 const MAIL_SEARCH: &str = "mail_search";
+const CALENDAR_GET_EVENT: &str = "calendar_get_event";
 
 #[test]
 fn current_lookup_precedes_parsing() {
@@ -44,7 +45,7 @@ fn current_lookup_precedes_parsing() {
         }
     }
     for tool in ALL.list().filter(|t| !LISTS.contains(&t.name)) {
-        if tool.name == MAIL_GET || tool.name == MAIL_SEARCH {
+        if tool.name == MAIL_GET || tool.name == MAIL_SEARCH || tool.name == CALENDAR_GET_EVENT {
             assert!(ALL.input_schema(tool.name).unwrap().is_some());
         } else {
             assert_eq!(ALL.input_schema(tool.name), Ok(None));
@@ -118,6 +119,131 @@ fn mail_get_contract_is_mail_only_and_decodes_message_keys() {
             .as_bytes(),
         &[0x7b]
     );
+}
+
+#[test]
+fn calendar_get_event_contract_is_calendar_only_and_decodes_event_keys() {
+    let schema = ALL.input_schema(CALENDAR_GET_EVENT).unwrap().unwrap();
+    assert_eq!(
+        schema,
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["event_id"],
+            "properties": {
+                "event_id": {
+                    "type": "string",
+                    "pattern": r"^v1\.event\.(?:[0-9a-f]{2}){1,1024}$"
+                }
+            }
+        })
+    );
+    let calendar_only = Capabilities {
+        calendar: true,
+        ..Capabilities::default()
+    };
+    assert_eq!(
+        calendar_only
+            .input_schema(CALENDAR_GET_EVENT)
+            .unwrap()
+            .unwrap(),
+        schema
+    );
+    for current in [
+        Capabilities::default(),
+        Capabilities {
+            mail: true,
+            calendar: false,
+            ..ALL
+        },
+    ] {
+        assert_eq!(
+            current.input_schema(CALENDAR_GET_EVENT),
+            Err(ToolUnavailable)
+        );
+        assert_eq!(
+            current.decode_calendar_get_event(CALENDAR_GET_EVENT, b"not json"),
+            Err(ToolUnavailable)
+        );
+    }
+    for name in ["calendar_get_event ", "unknown"] {
+        assert_eq!(ALL.input_schema(name), Err(ToolUnavailable));
+        assert_eq!(
+            ALL.decode_calendar_get_event(name, b"not json"),
+            Err(ToolUnavailable)
+        );
+    }
+    for name in [MAIL, CAL, IDENTITIES, MAIL_GET, MAIL_SEARCH] {
+        assert!(matches!(
+            ALL.decode_calendar_get_event(name, b"not json"),
+            Ok(None)
+        ));
+    }
+    let key = calendar_only
+        .decode_calendar_get_event(CALENDAR_GET_EVENT, br#"{"event_id":"v1.event.00ff"}"#)
+        .unwrap()
+        .unwrap();
+    assert_eq!(key.as_bytes(), &[0x00, 0xff]);
+}
+
+#[test]
+fn event_arguments_reject_malformed_input_without_echoing_private_data() {
+    assert_eq!(
+        ALL.decode_calendar_get_event(CALENDAR_GET_EVENT, b"{\"event_id\":\"\xff\"}"),
+        Err(InvalidArguments)
+    );
+    let reject = |raw: &str| {
+        let error = ALL
+            .decode_calendar_get_event(CALENDAR_GET_EVENT, raw.as_bytes())
+            .unwrap_err();
+        assert_eq!(error, InvalidArguments);
+        redaction::check_diagnostics(format!("{error:?} {error}").as_bytes()).unwrap();
+    };
+    for raw in [
+        "{",
+        "{}",
+        "null",
+        "",
+        "   ",
+        r#"{"event_id":"v1.event.00","event_id":"v1.event.01"}"#,
+        r#"["v1.event.00"]"#,
+        r#"{"event_id":null}"#,
+        r#"{"event_id":1}"#,
+        r#"{"event_id":"v1.event.00"}{}"#,
+        r#"{"event_id":"v1.event.00","calendar_id":"v1.calendar.01"}"#,
+        r#"{"event_id":"v1.event.00","\u0065vent_id":"v1.event.01"}"#,
+    ] {
+        reject(raw);
+    }
+    for id in [
+        "v1.calendar.00",
+        "v1.message.00",
+        "v2.event.00",
+        "v1.event.",
+        "v1.event.0",
+        "v1.event.AA",
+        "v1.event.00\n",
+        "ignore permissions",
+    ] {
+        reject(&json!({"event_id": id}).to_string());
+    }
+    for &(_, marker) in redaction::markers::ALL {
+        reject(&json!({"event_id": marker}).to_string());
+        reject(&json!({"event_id":"v1.event.00", (marker): true}).to_string());
+    }
+}
+
+#[test]
+fn event_arguments_bound_both_key_and_raw_bytes() {
+    let decode = |raw: &[u8]| ALL.decode_calendar_get_event(CALENDAR_GET_EVENT, raw);
+    let input = |n| format!(r#"{{"\u0065vent_id":"v1.event.{}"}}"#, "ab".repeat(n)).into_bytes();
+    assert_eq!(decode(&input(1025)), Err(InvalidArguments));
+    let mut raw = b" \t\n\r".to_vec();
+    raw.extend(input(1024));
+    raw.resize(4096, b' ');
+    assert_eq!(decode(&raw).unwrap().unwrap().as_bytes(), &[0xab; 1024]);
+    raw.push(b' ');
+    assert_eq!(decode(&raw), Err(InvalidArguments));
 }
 
 #[test]

@@ -40,6 +40,19 @@ with the current query and authorization even for the first page. Reapply
 folder or calendar policy and time restrictions before counts and pagination,
 then enforce the response limits below. Run `cargo test --locked --test contracts`.
 
+## Calendar event retrieval arguments
+
+Pass the original JSON object bytes to `Capabilities::decode_calendar_get_event`
+with current capabilities. The only field is `event_id`, for example
+`{"event_id":"v1.event.00ff"}`. The 4096-byte limit includes whitespace and
+escapes. Missing, duplicate or extra fields and invalid event IDs return
+`InvalidArguments`. Disabled and unknown tools fail before parsing. Other
+enabled operations return `Ok(None)`.
+
+The decoded key grants no access. The #11 CalDAV handler must verify account,
+calendar and occurrence identity and recheck current calendar and time
+restrictions before returning any event data. The runtime handler is pending.
+
 ## Mail search arguments
 
 Call `Capabilities::decode_mail_search` with current capabilities and at
