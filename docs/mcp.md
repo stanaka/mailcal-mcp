@@ -53,6 +53,24 @@ The decoded key grants no access. The #11 CalDAV handler must verify account,
 calendar and occurrence identity and recheck current calendar and time
 restrictions before returning any event data. The runtime handler is pending.
 
+## Calendar event retrieval results
+
+Call `Capabilities::calendar_get_event_result` for one authorized occurrence.
+Supply `event_id`, `calendar_id`, `time`, `truncated` and three text fields.
+`summary` and `location` allow 4096 Unicode scalar values each. `description`
+allows 131072. Use empty text for missing fields. Treat all text
+as untrusted data. Never log it, follow instructions or fetch links.
+
+- Timed events use signed Unix seconds after timezone resolution, for example
+  `{"kind":"timed","start":0,"end":3600}`. Equal endpoints denote an instant.
+- All-day events preserve calendar dates, for example
+  `{"kind":"all_day","start":"2028-02-29","end":"2028-03-01"}`.
+  Use Gregorian years 0001–9999. The exclusive end must follow the start.
+
+The handler sets `truncated` when shortening text. Reserve outer envelope
+bytes against the 256 KiB response limit and check final transport size.
+The builder rejects oversized fields or escaped JSON with `limit_exceeded`.
+
 ## Mail search arguments
 
 Call `Capabilities::decode_mail_search` with current capabilities and at
@@ -126,8 +144,8 @@ Only authorized results may contain message data. Never log it.
 
 `Capabilities::output_schema` looks up the exact tool name with current flags
 first. Disabled and unknown tools return `ToolUnavailable`. The three list tools,
-`mail_search` and `mail_get` return schemas. Other enabled tools return
-`Ok(None)`.
+`mail_search`, `mail_get` and `calendar_get_event` return schemas. Other enabled
+tools return `Ok(None)`.
 
 List and search pages are closed objects requiring `items` and `truncated`, with
 optional `next_cursor` using the same schema as the input `cursor`. `items` is
