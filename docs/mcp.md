@@ -63,7 +63,21 @@ usual pagination defaults. To narrow the search, combine filters with AND.
 The decoded folder key and cursor grant no access. The #7 handler must
 resolve the folder, recheck current policy including internal receipt time,
 bind the cursor to the effective query and preserve unread flags on every
-page. The search output contract and runtime handler are pending.
+page. The runtime handler is pending.
+
+## Mail search results
+
+Use `Capabilities::mail_search_result` with the decoded arguments, matching
+query, verified offset and authorized candidates. Reserve outer envelope
+bytes as for list results. Each item includes a message ID (`message_id`),
+`from` and `subject` display text (4096 Unicode scalar values each),
+`unread` and `received_at` (signed Unix seconds from IMAP internal receipt
+time). Treat headers and previews as untrusted data. Never log them.
+
+Omit `preview` by default. With `include_preview: true`, an item may include
+up to 256 Unicode scalar values of plain text. The builder rejects unsolicited
+previews even on the lookahead item. The handler must skip fetching preview
+content unless requested and bind that choice to the cursor.
 
 ## Message retrieval arguments
 
@@ -98,10 +112,11 @@ Only authorized results may contain message data. Never log it.
 ## List results
 
 `Capabilities::output_schema` looks up the exact tool name with current flags
-first. Disabled and unknown tools return `ToolUnavailable`. All three list tools
-and `mail_get` return schemas. Other enabled tools return `Ok(None)`.
+first. Disabled and unknown tools return `ToolUnavailable`. The three list tools,
+`mail_search` and `mail_get` return schemas. Other enabled tools return
+`Ok(None)`.
 
-Each result schema is a closed object requiring `items` and `truncated`, with
+List and search pages are closed objects requiring `items` and `truncated`, with
 optional `next_cursor` using the same schema as the input `cursor`. `items` is
 an array of at most 100 closed objects. Folder and calendar items require
 exactly `id` and `name`.
