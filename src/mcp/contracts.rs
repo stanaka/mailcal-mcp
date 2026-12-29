@@ -96,6 +96,9 @@ const MAX_MEDIA_TYPE: usize = 255;
 const MAX_SEARCH_TEXT: usize = 256;
 const MAX_PREVIEW: usize = 256;
 const MESSAGE_PATTERN: &str = r"^v1\.message\.(?:[0-9a-f]{2}){1,1024}$";
+const MAX_EVENT_TEXT: usize = 4096;
+const MAX_DESCRIPTION: usize = 131_072;
+const CALENDAR_PATTERN: &str = r"^v1\.calendar\.(?:[0-9a-f]{2}){1,1024}$";
 const EVENT_PATTERN: &str = r"^v1\.event\.(?:[0-9a-f]{2}){1,1024}$";
 const FOLDER_PATTERN: &str = r"^v1\.folder\.(?:[0-9a-f]{2}){1,1024}$";
 const SEARCH_TEXT_PATTERN: &str = r"^[^\u0000-\u001F\u007F]+$";
@@ -132,6 +135,32 @@ fn valid_shape(token: &str) -> bool {
             11 => b == b'.',
             _ => matches!(b, b'0'..=b'9' | b'a'..=b'f'),
         })
+}
+
+fn event_schema() -> Value {
+    let interval = |kind: &str, endpoint: Value| {
+        json!({
+            "type":"object", "additionalProperties":false,
+            "required":["kind","start","end"],
+            "properties":{"kind":{"const":kind},"start":endpoint,"end":endpoint}
+        })
+    };
+    json!({
+        "type":"object", "additionalProperties":false,
+        "required":["event_id","calendar_id","summary","location","description","time","truncated"],
+        "properties":{
+            "event_id":{"type":"string","pattern":EVENT_PATTERN},
+            "calendar_id":{"type":"string","pattern":CALENDAR_PATTERN},
+            "summary":{"type":"string","maxLength":MAX_EVENT_TEXT},
+            "location":{"type":"string","maxLength":MAX_EVENT_TEXT},
+            "description":{"type":"string","maxLength":MAX_DESCRIPTION},
+            "time":{"oneOf":[
+                interval("timed",json!({"type":"integer"})),
+                interval("all_day",json!({"type":"string","format":"date","pattern":r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"}))
+            ]},
+            "truncated":{"type":"boolean"}
+        }
+    })
 }
 
 fn mail_get_schema() -> Value {
@@ -270,9 +299,13 @@ impl Capabilities {
             self.lookup(name).ok_or(ToolError::ToolUnavailable)?;
             return Ok(Some(mail_get_schema()));
         }
+        if name == "calendar_get_event" {
+            self.lookup(name).ok_or(ToolError::ToolUnavailable)?;
+            return Ok(Some(event_schema()));
+        }
         let item = match self.list_kind(name)? {
             Some(ResourceKind::Folder) => named_item(FOLDER_PATTERN),
-            Some(ResourceKind::Calendar) => named_item(r"^v1\.calendar\.(?:[0-9a-f]{2}){1,1024}$"),
+            Some(ResourceKind::Calendar) => named_item(CALENDAR_PATTERN),
             Some(ResourceKind::Identity) => json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -410,14 +443,40 @@ impl Capabilities {
             check_max_length(attachment.filename, MAX_FILENAME)?;
             check_max_length(attachment.media_type, MAX_MEDIA_TYPE)?;
         }
-        let limit = MAX_RESPONSE_BYTES
-            .checked_sub(outer_bytes)
-            .ok_or(ToolError::LimitExceeded)?;
-        let result = MailGetResult(content);
-        let mut writer = CappedWriter { remaining: limit };
-        serde_json::to_writer(&mut writer, &result).map_err(|_| ToolError::LimitExceeded)?;
-        Ok(result)
+        bounded_result(MailGetResult(content), outer_bytes)
     }
+
+    /// Supply a single authorized occurrence after resolving timezone and policy.
+    pub fn calendar_get_event_result<'a>(
+        self,
+        content: EventContent<'a>,
+        outer_bytes: usize,
+    ) -> Result<EventResult<'a>, ToolError> {
+        self.lookup("calendar_get_event")
+            .ok_or(ToolError::ToolUnavailable)?;
+        ResourceKind::Event.decode(content.event_id)?;
+        ResourceKind::Calendar.decode(content.calendar_id)?;
+        check_max_length(content.summary, MAX_EVENT_TEXT)?;
+        check_max_length(content.location, MAX_EVENT_TEXT)?;
+        check_max_length(content.description, MAX_DESCRIPTION)?;
+        let valid = match content.time {
+            EventTime::Timed { start, end } => start <= end,
+            EventTime::AllDay { start, end } => valid_date(start) && valid_date(end) && start < end,
+        };
+        if !valid {
+            return Err(InvalidArguments);
+        }
+        bounded_result(EventResult(content), outer_bytes)
+    }
+}
+
+fn bounded_result<T: Serialize>(result: T, outer_bytes: usize) -> Result<T, ToolError> {
+    let remaining = MAX_RESPONSE_BYTES
+        .checked_sub(outer_bytes)
+        .ok_or(ToolError::LimitExceeded)?;
+    serde_json::to_writer(CappedWriter { remaining }, &result)
+        .map_err(|_| ToolError::LimitExceeded)?;
+    Ok(result)
 }
 
 fn validate_search_text(value: &str) -> Result<(), ToolError> {
@@ -456,6 +515,56 @@ pub struct MailContent<'a> {
 #[derive(Serialize)]
 #[serde(transparent)]
 pub struct MailGetResult<'a>(MailContent<'a>);
+
+#[derive(Serialize)]
+pub struct EventContent<'a> {
+    pub event_id: &'a str,
+    pub calendar_id: &'a str,
+    pub summary: &'a str,
+    pub location: &'a str,
+    pub description: &'a str,
+    pub time: EventTime<'a>,
+    pub truncated: bool,
+}
+
+#[derive(Serialize)]
+#[serde(transparent)]
+pub struct EventResult<'a>(EventContent<'a>);
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EventTime<'a> {
+    Timed { start: i64, end: i64 },
+    AllDay { start: &'a str, end: &'a str },
+}
+
+// Only compare dates lexically after checking the fixed-width Gregorian form.
+fn valid_date(date: &str) -> bool {
+    if date.len() != 10
+        || !date.bytes().enumerate().all(|(i, b)| match i {
+            4 | 7 => b == b'-',
+            _ => b.is_ascii_digit(),
+        })
+    {
+        return false;
+    }
+    let (Ok(year), Ok(month), Ok(day)) = (
+        date[..4].parse::<u16>(),
+        date[5..7].parse::<u8>(),
+        date[8..].parse::<u8>(),
+    ) else {
+        return false;
+    };
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let last = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => return false,
+    };
+    year > 0 && (1..=last).contains(&day)
+}
 
 struct CappedWriter {
     remaining: usize,

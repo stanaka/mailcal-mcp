@@ -524,6 +524,7 @@ fn output_schema_gates_current_lookup_and_omits_unsupported_tools() {
         (IDENTITIES, false),
         (MAIL_GET, false),
         (MAIL_SEARCH, false),
+        (CALENDAR_GET_EVENT, true),
         (CAL, true),
         ("mail_list_folders ", true),
         ("mail_get ", true),
@@ -544,10 +545,12 @@ fn output_schema_gates_current_lookup_and_omits_unsupported_tools() {
     let identities = ALL.output_schema(IDENTITIES).unwrap().unwrap();
     let mail_get = ALL.output_schema(MAIL_GET).unwrap().unwrap();
     let mail_search = ALL.output_schema(MAIL_SEARCH).unwrap().unwrap();
-    for tool in ALL
-        .list()
-        .filter(|t| !LISTS.contains(&t.name) && t.name != MAIL_GET && t.name != MAIL_SEARCH)
-    {
+    for tool in ALL.list().filter(|t| {
+        !LISTS.contains(&t.name)
+            && t.name != MAIL_GET
+            && t.name != MAIL_SEARCH
+            && t.name != CALENDAR_GET_EVENT
+    }) {
         assert_eq!(ALL.output_schema(tool.name), Ok(None));
     }
     let read_only = Capabilities {
@@ -1300,4 +1303,209 @@ fn search_pages_require_preview_opt_in_and_count_escaped_bytes() {
         0
     )
     .is_ok());
+}
+
+fn event() -> mcp::contracts::EventContent<'static> {
+    mcp::contracts::EventContent {
+        event_id: "v1.event.00ff",
+        calendar_id: "v1.calendar.ab",
+        summary: redaction::markers::CALENDAR,
+        location: "",
+        description: "",
+        time: mcp::contracts::EventTime::Timed { start: -1, end: 0 },
+        truncated: false,
+    }
+}
+
+#[test]
+fn event_schema_and_result_require_calendar_and_preserve_inert_text() {
+    use mcp::{contracts::EventContent, limits::MAX_RESPONSE_BYTES};
+    use redaction::markers::CALENDAR;
+    let current = Capabilities {
+        calendar: true,
+        ..Default::default()
+    };
+    let schema = current.output_schema(CALENDAR_GET_EVENT).unwrap().unwrap();
+    let props = &schema["properties"];
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(
+        schema["required"],
+        json!([
+            "event_id",
+            "calendar_id",
+            "summary",
+            "location",
+            "description",
+            "time",
+            "truncated"
+        ])
+    );
+    assert_eq!(props["truncated"]["type"], "boolean");
+    assert_eq!(
+        props["event_id"],
+        ALL.input_schema(CALENDAR_GET_EVENT).unwrap().unwrap()["properties"]["event_id"]
+    );
+    assert_eq!(
+        props["calendar_id"],
+        ALL.output_schema(CAL).unwrap().unwrap()["properties"]["items"]["items"]["properties"]
+            ["id"]
+    );
+    assert_eq!(props["summary"]["maxLength"], 4096);
+    assert_eq!(props["location"]["maxLength"], 4096);
+    assert_eq!(props["description"]["maxLength"], 131072);
+    for (i, kind, ty) in [(0, "timed", "integer"), (1, "all_day", "string")] {
+        let variant = &props["time"]["oneOf"][i];
+        assert_eq!(variant["additionalProperties"], false);
+        assert_eq!(variant["required"], json!(["kind", "start", "end"]));
+        assert_eq!(variant["properties"]["kind"]["const"], kind);
+        for key in ["start", "end"] {
+            assert_eq!(variant["properties"][key]["type"], ty);
+        }
+    }
+    let description = format!("{CALENDAR}\n\"mail_create_draft\"\u{0} https://example.invalid/");
+    let render = |outer| {
+        current
+            .calendar_get_event_result(
+                EventContent {
+                    location: CALENDAR,
+                    description: &description,
+                    truncated: true,
+                    ..event()
+                },
+                outer,
+            )
+            .map(|result| serde_json::to_vec(&result).unwrap())
+    };
+    let bytes = render(0).unwrap();
+    redaction::check_result(&bytes, &[CALENDAR]).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+        json!({
+            "event_id":"v1.event.00ff","calendar_id":"v1.calendar.ab","summary":CALENDAR,
+            "location":CALENDAR,"description":description,"truncated":true,
+            "time":{"kind":"timed","start":-1,"end":0}
+        })
+    );
+    let outer = MAX_RESPONSE_BYTES - bytes.len();
+    assert_eq!(render(outer), Ok(bytes));
+    assert_eq!(render(outer + 1), Err(LimitExceeded));
+    assert_eq!(render(usize::MAX), Err(LimitExceeded));
+}
+
+#[test]
+fn event_results_check_access_ids_and_text_bounds() {
+    use mcp::contracts::EventContent;
+    let invalid = || EventContent {
+        event_id: redaction::markers::CALENDAR,
+        ..event()
+    };
+    assert_eq!(
+        Capabilities {
+            calendar: false,
+            ..ALL
+        }
+        .calendar_get_event_result(invalid(), usize::MAX)
+        .err(),
+        Some(ToolUnavailable)
+    );
+    for row in [
+        invalid(),
+        EventContent {
+            calendar_id: "v1.event.00",
+            ..event()
+        },
+    ] {
+        let err = ALL.calendar_get_event_result(row, 0).err().unwrap();
+        assert_eq!(err, InvalidArguments);
+        redaction::check_diagnostics(format!("{err:?} {err}").as_bytes()).unwrap();
+    }
+    let long = "😀".repeat(4097);
+    let description = "a".repeat(131073);
+    for row in [
+        EventContent {
+            summary: &long,
+            ..event()
+        },
+        EventContent {
+            location: &long,
+            ..event()
+        },
+        EventContent {
+            description: &description,
+            ..event()
+        },
+    ] {
+        assert_eq!(
+            ALL.calendar_get_event_result(row, 0).err(),
+            Some(LimitExceeded)
+        );
+    }
+    assert!(ALL
+        .calendar_get_event_result(
+            EventContent {
+                summary: &long[..4096 * 4],
+                location: &long[..4096 * 4],
+                description: &description[..131072],
+                ..event()
+            },
+            0
+        )
+        .is_ok());
+}
+
+#[test]
+fn event_times_keep_dates_distinct_from_instants() {
+    use mcp::contracts::{
+        EventContent,
+        EventTime::{self, AllDay, Timed},
+    };
+    let time = |time: EventTime<'_>| {
+        ALL.calendar_get_event_result(EventContent { time, ..event() }, 0)
+            .map(|result| serde_json::to_value(result).unwrap()["time"].clone())
+    };
+    assert_eq!(
+        time(AllDay {
+            start: "2000-02-29",
+            end: "2000-03-01"
+        }),
+        Ok(json!({"kind":"all_day","start":"2000-02-29","end":"2000-03-01"}))
+    );
+    assert!(time(AllDay {
+        start: "2024-02-29",
+        end: "2024-03-01"
+    })
+    .is_ok());
+    assert!(time(Timed { start: 1, end: 1 }).is_ok());
+    assert_eq!(time(Timed { start: 1, end: 0 }), Err(InvalidArguments));
+    for start in [
+        "0000-01-01",
+        "1900-02-29",
+        "2023-02-29",
+        "2024-04-31",
+        "2024-00-01",
+        "2024-13-01",
+        "2024-01-00",
+        "2024-1-01",
+        "2024/01/01",
+        "2024-01-01Z",
+        "202😀-01",
+        "2024-01-+1",
+        "2025-01-01",
+        "2025-01-02",
+    ] {
+        assert_eq!(
+            time(AllDay {
+                start,
+                end: "2025-01-01"
+            }),
+            Err(InvalidArguments)
+        );
+    }
+    assert_eq!(
+        time(AllDay {
+            start: "2024-01-01",
+            end: "2024-02-30"
+        }),
+        Err(InvalidArguments)
+    );
 }
