@@ -16,7 +16,7 @@ have the same Cargo.toml and Cargo.lock as the local origin/main reference.
 ```
 
 Choose up to four distinct checks from `registry`, `limits`, `ids`, `cursors`,
-`redaction`, `contracts`, `check` and `clippy`. The last two compile tests.
+`redaction`, `contracts`, `clock`, `check` and `clippy`. The last two compile tests.
 Protocol, socket, subprocess and live suites are excluded from execution.
 
 ## Editing with Flash
@@ -31,9 +31,11 @@ private information. Limit the combined serialized model input to 64 KiB.
 ~/.codex/bin/mailcal-seatbelt/mailcal-sandbox edit '{"revision":"5f0dff101dc8c8565ef8f12b56d0e23b9003a7df518603d214c4767f13b7be78","task":"Cover leading tabs in malformed event IDs and document canonical IDs.","writable":["tests/ids.rs","docs/mcp.md"],"readable":["src/mcp/ids.rs"],"checks":["ids","registry"]}'
 ```
 
-- Assign 1–3 writable files. Select the six focused test files,
+- Assign 1–3 writable files. The legacy write list includes the original six suites,
   `src/mcp/{contracts,limits,registry}.rs` or `docs/mcp.md`. New files are
-  restricted to the listed tests. Include the matching suite for every
+  restricted to approved test paths. Explicit profiles can further restrict
+  assignments or add the clock fixture, ID parser and selected testing docs.
+  See the installed helper source README for the exact profile lists. Include the matching suite for every
   Rust file and at least one focused suite for every job.
 - Supply up to five additional, distinct read-only files. The broker
   accepts the writable list plus MCP cursor, error, ID and module sources
@@ -44,7 +46,8 @@ private information. Limit the combined serialized model input to 64 KiB.
   starting files per attempt. Ambiguous matches, overlapping ranges or
   out-of-scope paths reject the batch. Rustfmt and checks run in isolation.
   One correction is available for format, compile or test failures. The
-  model receives a fixed failure category and authorized source only.
+  model receives a fixed failure category and authorized source. For selected
+  compiler errors it can also receive a known Rust code, assigned file and line.
 
 ## Reading the report
 
@@ -58,8 +61,8 @@ manual corrections, reassignment and review findings separately.
 
 ## Trust boundary
 
-Only the installed broker's `verify` operation is eligible for automatic
-approval under the local project rule. Keep `edit` separately approved.
+Only broker `verify` and adapter `preflight`, `status` and `result` are
+eligible for automatic approval under local project rules. Keep `edit` separately approved.
 Never allowlist a general shell, Python interpreter or arbitrary profile.
 The broker must start outside a parent sandbox. Fail closed if Seatbelt
 cannot start. Use trusted build inputs, dependencies and tools. The pinned
@@ -67,3 +70,60 @@ model client has no tools. It retains provider authentication outside the
 sandbox. Test binaries cannot fork. Trusted compiler processes can still
 detach. Per-process limits do not bound aggregate memory or disk use.
 Recheck containment after macOS or toolchain changes.
+
+## Orca child workspaces
+
+Use the installed `~/.codex/bin/mailcal-seatbelt/mailcal-orca` from the primary
+mailcal-mcp checkout. The launcher is local to this Mac. Keep the single
+active assignment limit. Run `preflight` and inspect the actual mode, base
+revision, parent and binary pin before starting. An edit sends approved
+material to the model. Review every selected file at that revision first.
+
+Pass `start` one literal broker JSON job plus a positive integer `issue`
+and short `title`. A job without `task` runs offline verification.
+Replace REV with the full current origin/main commit in these examples.
+
+```sh
+~/.codex/bin/mailcal-seatbelt/mailcal-orca start '{"issue":4,"title":"Check contracts","revision":"REV","checks":["contracts"]}'
+~/.codex/bin/mailcal-seatbelt/mailcal-orca start '{"issue":4,"title":"Synthetic clock coverage","revision":"REV","profile":"testing","template":"add_regression_tests","task":"Test zero advance after a tick.","writable":["tests/clock.rs"],"readable":[{"path":"tests/common/clock.rs","symbols":["ControlledClock"]}],"checks":["clock"]}'
+```
+
+The trusted launcher creates a local child on a unique feature branch with
+setup skipped. It verifies Git ownership, parent and workspace identity,
+a clean base and the exact terminal handle. Orca may copy local rule files.
+Only approved names matching the primary copies are tolerated. It runs the
+broker from the primary checkout against immutable Git objects. The terminal
+receives a fixed executable and opaque job ID. It never receives the task
+as a shell command. The model has no shell, Git or Orca tools.
+
+With a matching local coordinator on run_0804d226f2ad, the adapter attempts
+a non-injecting dispatch. Require a successful offline trial in that session
+before supervised edits. Without a sender use terminal mode. Poll `status ID`
+every 10 seconds with a finite deadline. Terminal mode has no automatic
+coordinator wake-up. A timeout or missing receipt is not proof of exit.
+Inspect Orca and the stored state before recovery. Never rerun an ambiguous
+launch or report. A supervised send needs a confirmed receipt before apply.
+
+For `awaiting_review`, inspect `result ID` locally. Verify the full unified
+diff, intent and checks. Run `apply ID DIGEST` with the exact reviewed digest.
+The adapter checks the original revision, assigned files and canonical diff
+in a private copy, checks applicability in the clean child, then applies
+and compares bytes. Reinspect the child. Codex owns final testing, review,
+signing, pushes, PRs and merging. Set an external CARGO_TARGET_DIR when
+running project checks so ignored build artifacts stay out of the child.
+
+After confirming all child sessions have exited, use `cleanup ID verified`
+for offline verification or `cleanup ID merged` when the committed child
+tree matches origin/main. Orca may also open a separate shell. Inspect its
+identity and activity before closing only that idle startup shell. Keep
+unproven terminals and branches. Use `cleanup ID abandon` only after explicit
+abandonment, with a clean original base. For a confirmed missing workspace,
+`cleanup ID absent` reconciles the record without deleting a checkout.
+Do not force cleanup. A stuck supervised dispatch needs coordinator recovery.
+
+The private state directory is ~/.codex/mailcal-orca. Successful cleanup
+drops task and patch content. At the next start the adapter removes closed
+records older than 30 days and keeps room for 200 total assignments.
+The standalone broker and its aggregate metrics remain available. Never
+grant automatic approval for arbitrary terminal commands, edit jobs,
+patch application, cleanup or unrestricted omp.
