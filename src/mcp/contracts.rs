@@ -620,7 +620,51 @@ fn mail_search_item_schema() -> Value {
     })
 }
 
+fn draft_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "mail_create_draft" | "mail_create_reply_draft" | "mail_create_forward_draft"
+    )
+}
+
+#[derive(Serialize)]
+pub struct DraftResult {
+    saved: bool,
+}
+
+#[must_use]
+pub struct PreparedDraft(DraftResult);
+
+pub enum DraftOutcome {
+    Confirmed,
+    Rejected,
+    Unknown,
+}
+
+impl PreparedDraft {
+    /// Resolve exactly one attempted APPEND without a second fallible budget check.
+    pub fn resolve(self, outcome: DraftOutcome) -> Result<DraftResult, ToolError> {
+        match outcome {
+            DraftOutcome::Confirmed => Ok(self.0),
+            DraftOutcome::Rejected => Err(ToolError::DraftRejected),
+            DraftOutcome::Unknown => Err(ToolError::DraftStatusUnknown),
+        }
+    }
+}
+
 impl Capabilities {
+    /// Budget success before APPEND. This does not authorize the sender or destination.
+    pub fn prepare_draft_result(
+        self,
+        name: &str,
+        outer_bytes: usize,
+    ) -> Result<PreparedDraft, ToolError> {
+        self.lookup(name)
+            .filter(|tool| draft_tool(tool.name))
+            .ok_or(ToolError::ToolUnavailable)?;
+        bounded_result(DraftResult { saved: true }, outer_bytes).map(PreparedDraft)
+    }
+
     /// None denotes an enabled tool without an input contract.
     pub fn input_schema(self, name: &str) -> Result<Option<Value>, ToolError> {
         if name == "mail_get" {
@@ -695,6 +739,13 @@ impl Capabilities {
 
     /// None denotes an enabled tool without a declared result contract.
     pub fn output_schema(self, name: &str) -> Result<Option<Value>, ToolError> {
+        if draft_tool(name) {
+            self.lookup(name).ok_or(ToolError::ToolUnavailable)?;
+            return Ok(Some(json!({
+                "type":"object","additionalProperties":false,"required":["saved"],
+                "properties":{"saved":{"type":"boolean","const":true}}
+            })));
+        }
         if name == "mail_get" {
             self.lookup(name).ok_or(ToolError::ToolUnavailable)?;
             return Ok(Some(mail_get_schema()));
