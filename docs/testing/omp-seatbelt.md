@@ -25,7 +25,16 @@ Fetch origin first and inspect the entire contents of each selected file
 at the exact origin/main commit. Only assign authorized public or synthetic
 material. Both writable and readable files go to the external model. The
 credential filter cannot guarantee redaction. Keep arguments free of
-private information. Limit the combined serialized model input to 64 KiB.
+private information. Prefer assignments that include implementation, tests
+and documentation together when all files are approved and fit the budget.
+
+Run `mailcal-sandbox budget 'JOB'` with the edit JSON, omitting the Orca
+issue and title, for an offline UTF-8 size estimate. It uses the same
+serialization as the worker. Orca checks the initial budget before creating
+a workspace. Prefer up to 96 KiB. Initial requests allow 112 KiB, reserving
+16 KiB for one correction within the 128 KiB ceiling. A larger correction
+returns `needs_reassignment`. Job arguments and patches stay capped at
+64 KiB each. Edited files can be up to 128 KiB.
 
 ```sh
 ~/.codex/bin/mailcal-seatbelt/mailcal-sandbox edit '{"revision":"5f0dff101dc8c8565ef8f12b56d0e23b9003a7df518603d214c4767f13b7be78","task":"Cover leading tabs in malformed event IDs and document canonical IDs.","writable":["tests/ids.rs","docs/mcp.md"],"readable":["src/mcp/ids.rs"],"checks":["ids","registry"]}'
@@ -40,14 +49,22 @@ private information. Limit the combined serialized model input to 64 KiB.
 - Supply up to five additional, distinct read-only files. The broker
   accepts the writable list plus MCP cursor, error, ID and module sources
   and the synthetic redaction helper and marker fixture.
+- Full-file edits are the default. Keep paths in `writable` and optionally
+  add a top-level field such as
+  `"regions":{"src/mcp/contracts.rs":{"symbols":["Capabilities::output_schema"]},"tests/contracts.rs":{"insert_after":"current_lookup_precedes_parsing"}}`.
+  Select 1–8 distinct Rust declarations per file or one unchanged insertion
+  anchor. The selector uses rustfmt layout. Inspect the matched declarations
+  and authorize entire files even when sending excerpts. Surrounding text
+  is checked before and after formatting and again before patch application.
 - The legacy `test` and `path` fields still work for one suite and one file.
   Never mix a legacy key with its list equivalent.
 - The broker validates up to twelve exact replacements against the same
   starting files per attempt. Ambiguous matches, overlapping ranges or
   out-of-scope paths reject the batch. Rustfmt and checks run in isolation.
-  One correction is available for format, compile or test failures. The
-  model receives a fixed failure category and authorized source. For selected
-  compiler errors it can also receive a known Rust code, assigned file and line.
+  One correction is available for format, compile, Clippy or test failures.
+  Feedback can include allowlisted Rust or Clippy codes and lines in the
+  supplied source, or up to four failing test names already in that source.
+  Raw compiler and test logs stay local.
 
 ## Reading the report
 
@@ -111,6 +128,13 @@ in a private copy, checks applicability in the clean child, then applies
 and compares bytes. Reinspect the child. Codex owns final testing, review,
 signing, pushes, PRs and merging. Set an external CARGO_TARGET_DIR when
 running project checks so ignored build artifacts stay out of the child.
+
+Use `summary ID` for compact progress and failure details. For an edit in
+`needs_reassignment`, confirm worker exit and run `takeover ID` from the
+primary checkout before making coordinator edits. This verifies the clean
+original child and settled dispatch. The coordinator owns verification and
+review. After merge, use `cleanup ID merged` for the `coordinator_owned`
+child with the usual tree and terminal checks.
 
 After confirming all child sessions have exited, use `cleanup ID verified`
 for offline verification or `cleanup ID merged` when the committed child
