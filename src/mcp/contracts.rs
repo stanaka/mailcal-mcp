@@ -126,6 +126,16 @@ pub struct ReplyDraftArguments {
     pub body: String,
 }
 
+pub struct ForwardDraftArguments {
+    pub message: UntrustedKey,
+    pub identity: Option<UntrustedKey>,
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub bcc: Vec<String>,
+    pub include_attachments: bool,
+    pub body: String,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
@@ -190,6 +200,22 @@ struct MailCreateReplyDraftInput {
     identity_id: Option<String>,
     #[serde(default)]
     reply_all: bool,
+    body: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MailCreateForwardDraftInput {
+    message_id: String,
+    #[serde(default, deserialize_with = "present")]
+    identity_id: Option<String>,
+    to: Vec<String>,
+    #[serde(default)]
+    cc: Vec<String>,
+    #[serde(default)]
+    bcc: Vec<String>,
+    #[serde(default)]
+    include_attachments: bool,
     body: String,
 }
 
@@ -629,6 +655,33 @@ fn mail_create_reply_draft_schema() -> Value {
     })
 }
 
+fn mail_create_forward_draft_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["message_id", "to", "body"],
+        "properties": {
+            "message_id": {
+                "type": "string",
+                "pattern": MESSAGE_PATTERN
+            },
+            "identity_id": {
+                "type": "string",
+                "pattern": r"^v1\.identity\.(?:[0-9a-f]{2}){1,1024}$"
+            },
+            "to": draft_recipients_schema(1),
+            "cc": draft_recipients_schema(0),
+            "bcc": draft_recipients_schema(0),
+            "include_attachments": {"type": "boolean"},
+            "body": {
+                "type": "string",
+                "maxLength": MAX_BODY,
+                "pattern": DRAFT_BODY_PATTERN
+            }
+        }
+    })
+}
+
 fn mail_search_schema() -> Value {
     json!({
         "type": "object",
@@ -760,6 +813,10 @@ impl Capabilities {
         if name == "mail_create_reply_draft" {
             self.lookup(name).ok_or(ToolError::ToolUnavailable)?;
             return Ok(Some(mail_create_reply_draft_schema()));
+        }
+        if name == "mail_create_forward_draft" {
+            self.lookup(name).ok_or(ToolError::ToolUnavailable)?;
+            return Ok(Some(mail_create_forward_draft_schema()));
         }
         Ok(self.has_list_contract(name)?.then(|| {
             json!({
@@ -1058,19 +1115,7 @@ impl Capabilities {
             .as_deref()
             .map(|id| ResourceKind::Identity.decode(id))
             .transpose()?;
-        let recipients = to
-            .len()
-            .checked_add(cc.len())
-            .and_then(|len| len.checked_add(bcc.len()))
-            .ok_or(InvalidArguments)?;
-        if to.is_empty() || recipients > MAX_DRAFT_RECIPIENTS {
-            return Err(InvalidArguments);
-        }
-        for address in to.iter().chain(&cc).chain(&bcc) {
-            if !valid_draft_address(address) {
-                return Err(InvalidArguments);
-            }
-        }
+        validate_draft_recipients(&to, &cc, &bcc)?;
         if !valid_draft_subject(&subject) || !valid_draft_body(&body) {
             return Err(InvalidArguments);
         }
@@ -1114,6 +1159,47 @@ impl Capabilities {
             message,
             identity,
             reply_all,
+            body,
+        }))
+    }
+
+    pub fn decode_mail_create_forward_draft(
+        self,
+        name: &str,
+        raw: &[u8],
+    ) -> Result<Option<ForwardDraftArguments>, ToolError> {
+        self.lookup(name).ok_or(ToolError::ToolUnavailable)?;
+        if name != "mail_create_forward_draft" {
+            return Ok(None);
+        }
+        if raw.len() > MAX_DRAFT_BYTES || !raw.trim_ascii_start().starts_with(b"{") {
+            return Err(InvalidArguments);
+        }
+        let MailCreateForwardDraftInput {
+            message_id,
+            identity_id,
+            to,
+            cc,
+            bcc,
+            include_attachments,
+            body,
+        } = serde_json::from_slice(raw).map_err(|_| InvalidArguments)?;
+        let message = ResourceKind::Message.decode(&message_id)?;
+        let identity = identity_id
+            .as_deref()
+            .map(|id| ResourceKind::Identity.decode(id))
+            .transpose()?;
+        validate_draft_recipients(&to, &cc, &bcc)?;
+        if !valid_draft_body(&body) {
+            return Err(InvalidArguments);
+        }
+        Ok(Some(ForwardDraftArguments {
+            message,
+            identity,
+            to,
+            cc,
+            bcc,
+            include_attachments,
             body,
         }))
     }
@@ -1283,6 +1369,30 @@ fn valid_draft_address(address: &str) -> bool {
                 .iter()
                 .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
     })
+}
+
+fn validate_draft_recipients(
+    to: &[String],
+    cc: &[String],
+    bcc: &[String],
+) -> Result<(), ToolError> {
+    let recipients = to
+        .len()
+        .checked_add(cc.len())
+        .and_then(|len| len.checked_add(bcc.len()))
+        .ok_or(InvalidArguments)?;
+    if to.is_empty() || recipients > MAX_DRAFT_RECIPIENTS {
+        return Err(InvalidArguments);
+    }
+    if to
+        .iter()
+        .chain(cc)
+        .chain(bcc)
+        .any(|address| !valid_draft_address(address))
+    {
+        return Err(InvalidArguments);
+    }
+    Ok(())
 }
 
 fn valid_draft_subject(subject: &str) -> bool {
