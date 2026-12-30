@@ -1,5 +1,6 @@
 pub mod authorization;
 pub mod config;
+pub mod derived;
 pub mod mcp;
 pub mod policy;
 pub mod references;

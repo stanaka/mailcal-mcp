@@ -5,6 +5,8 @@ mod clock;
 #[allow(dead_code)]
 #[path = "../src/config/mod.rs"]
 mod config;
+#[path = "../src/derived.rs"]
+pub mod derived;
 #[allow(dead_code)]
 #[path = "common/environment.rs"]
 mod environment;
@@ -24,10 +26,16 @@ use environment::Environment;
 use mcp::cursor::{Cursors, Query};
 use mcp::error::ToolError::{InvalidArguments, ResourceUnavailable, UpstreamFailure};
 use mcp::ids::ResourceKind;
+use mcp::limits::{Framing, PageSize};
 use references::{Message, Occurrence};
 use std::cell::Cell;
 use std::fs;
 use std::time::{Duration, UNIX_EPOCH};
+
+const FRAMING: Framing = Framing {
+    envelope_bytes: 2,
+    separator_bytes: 1,
+};
 
 fn prepared(env: &Environment, input: &str) -> ReadyConfig {
     let root = env.credentials();
@@ -385,4 +393,129 @@ fn positions_check_page_one_policy_and_resume_with_fresh_resources() {
         ))),
         Err(InvalidArguments)
     );
+}
+
+fn message(resource: &str, received_at: i64, value: i32) -> Message<i32> {
+    Message {
+        resource: resource.into(),
+        received_at,
+        value,
+    }
+}
+
+fn occurrence(resource: &str, start: i64, end: i64, value: i32) -> Occurrence<i32> {
+    Occurrence {
+        resource: resource.into(),
+        start,
+        end,
+        value,
+    }
+}
+
+fn paged<T>(size: PageSize, candidates: &[&T], offset: u32) -> (usize, bool, Option<u32>) {
+    let page = size.fit(candidates, FRAMING, |_| 1).unwrap();
+    (
+        page.items.len(),
+        page.truncated,
+        page.next_offset(offset).unwrap(),
+    )
+}
+
+#[test]
+fn derived_authorization_filters_before_counts_offsets_and_lookahead() {
+    let env = Environment::new().unwrap();
+    let mut clock = ControlledClock::new(UNIX_EPOCH + Duration::from_secs(1_000));
+    let now = epoch(&clock);
+    let ready = prepared(
+        &env,
+        "mail = { username = 'u', credential = 'shared', allowed_folders = ['INBOX'], history_seconds = 60 }
+         calendar = { username = 'u', credential = 'shared', allowed_calendars = ['work'], past_seconds = 60, future_seconds = 0 }",
+    );
+    let messages = [
+        message("Sent", now, 10),
+        message("INBOX", now - 60, 11),
+        message("INBOX", now - 61, 12),
+        message("INBOX", now, 13),
+        message("INBOX", now - 1, 16),
+        message("Archive", now, 14),
+        message("INBOX", now - 1000, 15),
+    ];
+    let occurrences = [
+        occurrence("home", now - 10, now, 20),
+        occurrence("work", now - 60, now - 59, 21),
+        occurrence("work", now - 61, now - 60, 22),
+        occurrence("work", now - 1, now, 23),
+        occurrence("work", now - 2, now - 1, 25),
+        occurrence("home", now - 1, now, 24),
+        occurrence("work", now - 1000, now - 999, 26),
+    ];
+    let size = PageSize::new(Some(1)).unwrap();
+    let mail_page = |offset| ready.message_candidates(&messages, now, offset, size);
+    let calendar_page = |offset| ready.occurrence_candidates(&occurrences, now, offset, size);
+    assert_eq!(ready.message_count(&messages, now), 3);
+    assert_eq!(ready.occurrence_count(&occurrences, now), 3);
+    assert_eq!(mail_page(0), vec![&11, &13]);
+    assert_eq!(calendar_page(0), vec![&21, &23]);
+    let page = paged(size, &mail_page(0), 0);
+    assert_eq!(page, (1, true, Some(1)));
+    let next = page.2.unwrap();
+    assert_eq!(paged(size, &calendar_page(0), 0), (1, true, Some(1)));
+    assert_eq!(paged(size, &mail_page(2), 2), (1, false, None));
+    assert_eq!(paged(size, &calendar_page(2), 2), (1, false, None));
+    assert!(mail_page(3).is_empty() && mail_page(u32::MAX).is_empty());
+    assert!(calendar_page(3).is_empty() && calendar_page(u32::MAX).is_empty());
+
+    clock.checked_advance(Duration::from_secs(50)).unwrap();
+    let later = epoch(&clock);
+    assert_eq!(ready.message_count(&messages, later), 2);
+    assert_eq!(ready.occurrence_count(&occurrences, later), 2);
+    let mail_page = |offset| ready.message_candidates(&messages, later, offset, size);
+    let calendar_page = |offset| ready.occurrence_candidates(&occurrences, later, offset, size);
+    assert_eq!(mail_page(0), vec![&13, &16]);
+    assert_eq!(calendar_page(0), vec![&23, &25]);
+    assert_eq!(mail_page(next), vec![&16]);
+    assert_eq!(calendar_page(next), vec![&25]);
+
+    let changed = prepared(
+        &env,
+        "mail = { username = 'u', credential = 'shared', allowed_folders = ['Drafts'] }
+         calendar = { username = 'u', credential = 'shared', allowed_calendars = ['personal'] }",
+    );
+    assert_eq!(changed.message_count(&messages, later), 0);
+    assert_eq!(changed.occurrence_count(&occurrences, later), 0);
+    assert!(changed
+        .message_candidates(&messages, later, next, size)
+        .is_empty());
+    assert!(changed
+        .occurrence_candidates(&occurrences, later, next, size)
+        .is_empty());
+
+    let mail = prepared(
+        &env,
+        "mail = { username = 'u', credential = 'shared', allowed_folders = ['INBOX'] }",
+    );
+    let calendar = prepared(
+        &env,
+        "calendar = { username = 'u', credential = 'shared', allowed_calendars = ['work'] }",
+    );
+    assert_eq!(
+        (
+            mail.message_count(&messages, later),
+            mail.occurrence_count(&occurrences, later)
+        ),
+        (5, 0)
+    );
+    assert_eq!(
+        (
+            calendar.message_count(&messages, later),
+            calendar.occurrence_count(&occurrences, later)
+        ),
+        (0, 5)
+    );
+    assert!(mail
+        .occurrence_candidates(&occurrences, later, 0, size)
+        .is_empty());
+    assert!(calendar
+        .message_candidates(&messages, later, 0, size)
+        .is_empty());
 }
