@@ -53,12 +53,12 @@ wildcard expansion or display-name matching. The policy also denies malformed lo
 independent, and `draft_creation` remains a separate permission that grants no
 read access.
 
-The parser returns a redacted `ReadPolicy` with an `allows(identifier)` method.
-Startup carries it unchanged to `ReadyAccount`, and debug output never reveals
-allowlist entries. Runtime enforcement remains pending. IMAP and CalDAV
-clients and MCP handlers must derive canonical identifiers, call `allows`
-before discovery, listing, search, reads, pages, replies, forwards, counts and
-aggregated results, and recheck changed allowlists on each request.
+Debug output hides allowlist entries. Use `ReadyConfig::allows_folder` and
+`allows_calendar` for discovery only. For reads, `allows_message` and
+`allows_occurrence` check both the resource and the time window. Disabled
+services deny access. Draft creation grants no read access to Drafts.
+Recheck references against the current configuration and time on every
+request. Filter before computing counts or other derived results.
 
 ## Time policies
 
@@ -79,9 +79,9 @@ Mail and calendar policies are independent.
 
 The parser uses `policy::MailPolicy::new` and `policy::CalendarPolicy::new` to
 validate each service policy and attaches it as `Account::time_policy`. Startup
-retains the typed value unchanged as `ReadyAccount::time_policy`. Runtime
-enforcement against upstream events remains pending. Time policy fields have
-no environment overrides. Set them in TOML.
+retains the typed value unchanged as `ReadyAccount::time_policy`. Shared
+authorization applies it to reads. Handler integration remains pending. Time
+policy fields have no environment overrides. Set them in TOML.
 
 The `toml` crate handles syntax, duplicate keys and nesting limits. Only
 `std`, `parse` and `serde` are enabled to decode a table for separate schema
