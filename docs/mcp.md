@@ -452,6 +452,26 @@ envelope or first item, or arithmetic overflow, returns `limit_exceeded` with
 `DoNotRetry`. Run `cargo test --locked --test limits` for examples. Transport
 serialization and runtime enforcement are pending.
 
+## Authorized counts and candidates
+
+On each request, supply a bounded, complete, ordered slice of fresh
+`Message<T>` or `Occurrence<T>` metadata for the exact query. Use the same
+Unix-second `now` for counts and page selection. Fail the request on upstream
+errors or incomplete input. Never fetch content before authorization.
+
+`ReadyConfig::message_count` and `occurrence_count` count only authorized
+items. `message_candidates` and `occurrence_candidates` apply the same
+checks before skipping the verified offset. They return references to
+authorized values in order, including at most one extra item for lookahead.
+An offset beyond the visible results yields an empty page. Disabled services
+yield zero and empty candidates internally. Handlers must still check tool
+availability and access to the requested resource first.
+
+Map authorized candidates to response items for the existing page builders.
+They apply the byte budget and advance by the number actually returned.
+Recheck policy and time on resume. Hidden items must never affect counts,
+offsets or truncation.
+
 ## Pagination cursors
 
 Create one `Cursors` per server instance. Use `getrandom` for a dedicated
