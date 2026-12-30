@@ -530,3 +530,71 @@ fn derived_authorization_filters_before_counts_offsets_and_lookahead() {
 mod availability_tests;
 #[path = "authorization/drafts.rs"]
 mod draft_tests;
+
+#[test]
+fn resumed_mail_search_drops_expired_lookahead_and_rechecks_folder() {
+    use mcp::{contracts::MailSearchItem, registry::Capabilities};
+    use serde_json::json;
+
+    let env = Environment::new().unwrap();
+    let ready = prepared(
+        &env,
+        "mail = { username = 'u', credential = 'shared', history_seconds = 60 }",
+    );
+    let revoked = prepared(
+        &env,
+        "mail = { username = 'u', credential = 'shared', allowed_folders = [] }",
+    );
+    let mut clock = ControlledClock::new(UNIX_EPOCH + Duration::from_secs(100));
+    let caps = Capabilities {
+        mail: true,
+        ..Default::default()
+    };
+    let cursors = Cursors::new().unwrap();
+    let q = query("INBOX:7");
+    let ids = ["a", "b", "c"].map(|key| ResourceKind::Message.encode(key.as_bytes()).unwrap());
+    let rows = [(100, 0), (90, 1), (40, 2)].map(|(received_at, index)| Message {
+        resource: "INBOX".into(),
+        received_at,
+        value: (received_at, &ids[index]),
+    });
+    let search = |config: &ReadyConfig, now, input: serde_json::Value| {
+        let args = caps
+            .decode_mail_search(q.operation, &serde_json::to_vec(&input).unwrap())?
+            .unwrap();
+        let offset = config.folder_position(&cursors, q, args.page.cursor.as_deref(), |_| {
+            Ok(Some("INBOX".into()))
+        })?;
+        let candidates = config.message_candidates(&rows, now, offset, args.page.page_size);
+        let items: Vec<_> = candidates
+            .into_iter()
+            .map(|&(received_at, message_id)| MailSearchItem {
+                message_id,
+                from: "sender@example.invalid",
+                subject: "test",
+                unread: true,
+                received_at,
+                preview: None,
+            })
+            .collect();
+        let result = caps.mail_search_result(q, &cursors, offset, &args, &items, 0)?;
+        Ok::<_, mcp::error::ToolError>(serde_json::to_value(result).unwrap())
+    };
+    let first = search(&ready, epoch(&clock), json!({"page_size":1})).unwrap();
+    let resume = json!({"page_size":1,"cursor":first["next_cursor"]});
+    assert_eq!(ready.message_count(&rows, epoch(&clock)), 3);
+    assert_eq!(
+        search(&ready, epoch(&clock), resume.clone()).unwrap()["truncated"],
+        true
+    );
+
+    clock.checked_advance(Duration::from_secs(1)).unwrap();
+    let now = epoch(&clock);
+    assert_eq!(ready.message_count(&rows, now), 2);
+    let page = search(&ready, now, resume.clone()).unwrap();
+    assert_eq!(page["items"].as_array().unwrap().len(), 1);
+    assert_eq!(page["items"][0]["message_id"], ids[1]);
+    assert_eq!(page["truncated"], false);
+    assert!(page.get("next_cursor").is_none());
+    assert_eq!(search(&revoked, now, resume), Err(ResourceUnavailable));
+}

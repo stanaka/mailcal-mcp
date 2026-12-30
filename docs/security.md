@@ -165,6 +165,28 @@ include formatting, Clippy and a locked release build. Record the revision,
 commands, results and skipped checks. Report provider checks separately.
 These tests do not exercise a running MCP server.
 
+### Integrated authorization review for #5
+
+An independent Codex reviewer examined `ffb7322..b861427` after Antigravity
+exhausted its quota. Static review found no confirmed policy defect. Two
+medium-priority test gaps prompted the following regressions. Run
+`cargo test --locked --test authorization --test policy_time` to reproduce them
+alongside the time, reference, derived-result and availability checks.
+
+- `resumed_mail_search_drops_expired_lookahead_and_rechecks_folder` resumes
+  an issued cursor after a clock advance. The expired lookahead must disappear
+  from the count and serialized continuation. Revoking the folder denies resume.
+- `draft_creation_never_grants_access_to_the_destination` exercises a denied
+  destination under both empty and Inbox-only read policies. It checks
+  creation, discovery, counts, direct reads, replies, forwards and errors
+  against the same configuration.
+
+These tests use synthetic metadata and adapters. The executable still handles
+only version requests. Verify account and generation binding, receipt times,
+per-occurrence expansion, complete coverage including buffers, and actual
+APPEND behavior when protocol handlers land. A passing policy test cannot
+establish that a handler invokes the check or supplies trustworthy metadata.
+
 ### Planned regression coverage
 
 Feature owners add the following cases as features land. Use #19 local
@@ -176,7 +198,7 @@ for security weaknesses. `make e2e` and `make security` are planned.
 | --- | --- |
 | Configuration #3 | Directory precedence at startup, escaping symlinks, invalid files, no secret leaks on startup or runtime failure |
 | MCP #4 | Disabled calls absent and rejected, malformed arguments bounded, noncanonical IDs and cursors rejected, tampering cannot bypass policy or query binding |
-| Policy #5 | Changed allowlists and advancing clocks deny stale IDs, pages and indirect counts |
+| Policy #5 | Verify the shared checks through real handlers with scripted IMAP and CalDAV peers, including stale IDs, changed permissions, expired lookahead and incomplete coverage |
 | Connections #6, discovery #11 | Bad certificates, hostname mismatch, downgrade and multi-hop redirects fail without credentials reaching an untrusted peer |
 | Upstream clients #6, #11 and HTTP #14 | Inspect requests at every IMAP and CalDAV peer, including trusted discovery and redirect targets, for absence of the MCP bearer token and incoming Authorization header |
 | Runtime #4, #8, #11, #14, #15 | On success and injected failures, scan stderr, logs and error responses separately for tokens, authorization headers, account and content markers and raw upstream errors. Allow permitted fields only in successful results |
