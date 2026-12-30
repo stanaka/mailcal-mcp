@@ -33,3 +33,39 @@ changes to system trust. Set client read and write timeouts too. The accepted
 stream's timeouts apply per blocking operation. Bound total handshake and
 script time separately with a monotonic deadline and limit bytes and steps.
 Use synthetic data only, as other local processes can connect.
+
+## Scripted loopback peers
+
+`tests/common/script.rs` wraps `LoopbackListener` streams for reusable scripted
+peers. Declare `common/listener.rs` as `listener` before `common/script.rs` as
+`script`. The latter uses `crate::listener::LoopbackListener`.
+
+```rust
+use script::{run, DeadlineStream, Step::{Expect, Send}};
+
+let mut peer = DeadlineStream::accept(&listener, Duration::from_secs(3))?;
+run(&mut peer, &[Send(b"* OK ready\r\n"), Expect(b"a1 LOGIN alice synthetic\r\n")])
+```
+
+`DeadlineStream` owns the `TcpStream` and exposes no raw socket. One monotonic
+deadline covers accept (including time waiting to accept) or connect and every
+blocking read, write, and flush by resetting both socket timeouts to the
+remaining budget before each operation. Use `DeadlineStream::connect(&listener, timeout)` for the local client.
+Dropping the stream closes the connection on
+success or failure.
+
+`run` accepts any `Read + Write`, including future TLS streams. Borrowed
+`Expect` and `Send` steps omit `Debug`. Sends flush and expectations match exact
+bytes with a fixed 1 KiB scratch buffer, failing closed on missing data,
+mismatch, timeout, or IO errors. More than 128 steps or 1 MiB of aggregate
+bytes fails before any IO. Errors carry fixed text with no payload or
+underlying OS details.
+
+The runner handles one synchronous stream with in-memory expectations.
+It leaves extra bytes unread. Run `cargo test --locked --test script`. Use synthetic data,
+scoped threads, client timeouts, and joined peers.
+
+For TLS, run the handshake over a `DeadlineStream` so one budget covers
+handshake and script, then pass the TLS stream to the same `run` API with
+synthetic certificates and loopback-only trust roots. No TLS dependency belongs
+in this base.
