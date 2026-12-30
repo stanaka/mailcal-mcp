@@ -29,3 +29,15 @@ fn expires_at_end() {
 
 This fixture affects only callers that consume its value. Keep real
 monotonic deadlines for subprocess and network timeouts.
+
+## Policy time authorization
+
+`src/policy.rs` uses signed `i64` Unix seconds with `now` injected into every
+decision. Absolute bounds are optional half-open `[start, end)` intervals and
+reject equal or inverted ends. `MailPolicy::allows_receipt` also applies an
+optional rolling history window `[now - history, now]`, inclusive at `now`.
+`CalendarPolicy::allows_occurrence` requires full containment of a nonempty
+half-open occurrence in the absolute bounds and in optional independent
+rolling limits `[now - past, now + future)`. Omitted sides are unbounded;
+negative rolling values are rejected. Arithmetic overflow or empty
+intersections deny access. Run `cargo test --offline --locked --test policy_time`.
