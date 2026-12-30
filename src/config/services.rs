@@ -40,7 +40,7 @@ impl fmt::Debug for ReadPolicy {
     }
 }
 
-fn valid_identifier(value: &str) -> bool {
+pub(crate) fn valid_identifier(value: &str) -> bool {
     value.len() <= 4096 && !value.trim().is_empty() && !value.contains(char::is_control)
 }
 

@@ -1,5 +1,7 @@
 #[path = "../src/authorization.rs"]
 mod authorization;
+#[path = "../src/availability.rs"]
+mod availability;
 #[path = "common/clock.rs"]
 mod clock;
 #[allow(dead_code)]
@@ -519,3 +521,6 @@ fn derived_authorization_filters_before_counts_offsets_and_lookahead() {
         .message_candidates(&messages, later, 0, size)
         .is_empty());
 }
+
+#[path = "authorization/availability.rs"]
+mod availability_tests;

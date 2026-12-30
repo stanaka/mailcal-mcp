@@ -97,6 +97,36 @@ time and occurrence policy. Reject an empty selection, an out-of-policy
 range or incomplete coverage, including denied or unavailable calendars
 and truncated data. Never infer free time from missing data.
 
+## Shared availability authorization
+
+The pending handlers must call `ReadyConfig::authorize_free_busy` or
+`ReadyConfig::authorize_slots` with decoded arguments, the current Unix time
+and a mutable `AvailabilitySource`, and only proceed on success. The gate
+rejects a disabled calendar, an invalid range, an out-of-range buffer or
+overflow, and a range outside the current calendar time policy before any
+source lookup. Slot coverage expands the validated request by its buffers,
+and the expanded range must also remain in policy. Explicit selections must
+resolve to 1–16 unique, allowed canonical names. Omitted selections use
+complete discovery, filter to allowed names and reject an empty effective
+selection without truncating. The entire selection is validated before any
+coverage call. Each authorized name must then report complete coverage for
+the exact range, including slot buffers. Any gap returns
+`ResourceUnavailable` with no partial name list.
+
+The `AvailabilitySource` is trusted to check upstream state freshly for
+every call. Resolving an explicit key returns its canonical collection name
+or `None` when missing, ambiguous or unavailable. Discovery returns a
+bounded, fresh, complete list of canonical names or `None` when unavailable,
+incomplete or truncated. Malformed or duplicate discovery entries fail the entire request.
+Coverage
+returns `true` only for complete current coverage of one canonical collection
+over the exact half-open range, enforcing per-occurrence policy and including
+every overlapping occurrence. Unavailable or truncated data, excluded
+overlapping occurrences or boundary gaps return `false`. Handlers must not
+log raw keys, source failures or denied names. The pending #13 handler must
+wire this trusted source before computing results and must not infer
+availability from missing coverage.
+
 ## Calendar free/busy results
 
 Call `Capabilities::calendar_free_busy_result` with the decoded request,
