@@ -18,23 +18,14 @@ Use English for code, documentation and GitHub issues unless asked otherwise.
   Keep one omp assignment active at a time.
   Keep architecture, new security decisions, ambiguous writes and cross-system
   debugging with Codex. Keep Antigravity independent.
-- On Apple Silicon macOS, prefer the [Seatbelt broker](docs/testing/omp-seatbelt.md)
-  for supported edits. From the primary checkout use the installed
-  `~/.codex/bin/mailcal-seatbelt/mailcal-sandbox` with `edit` or `verify` and
-  one literal quoted JSON argument. Review every writable and readable blob
-  at the exact origin/main commit for external disclosure before editing.
-  Assign at most three writable files and five read-only files. Require
-  matching focused suites. Keep verification offline and fail closed on
-  isolation errors. Local rules may approve the installed
-  broker for bounded edits after coordinator inspection. Never allowlist
-  unrestricted commands.
-- For Orca child assignments, use the installed `mailcal-orca` adapter
-  from the primary checkout. Follow the [child workflow](docs/testing/omp-seatbelt.md#orca-child-workspaces).
-  Confirm the actual reporting mode. Review the complete proposal before
-  applying its digest in the assigned child. Keep all Git publication,
-  review and cleanup decisions with the coordinator. Use `close-idle ID`
-  for an unused startup shell and `finish ID` after merge or verification.
-  Never dispatch raw omp.
+- Prefer the [native Orca worker](docs/testing/omp-native.md) for isolated edits.
+  From the primary checkout use the installed `~/.local/bin/omp-orca`.
+  Check preflight and review the entire tracked base revision and task for
+  external disclosure to OpenCode Go before dispatch. Stop on isolation errors.
+  Confirm the actual reporting mode. Keep tests offline in the worker.
+  Inspect the complete proposal before applying its digest in the assigned
+  child. The coordinator owns verification, independent review, Git publication
+  and cleanup. Never dispatch raw omp or allowlist unrestricted commands.
 - For text-only assignments, resolve the installed helper from the local
   `.codex/rules/omp.rules`. Invoke that absolute path directly with one of
   `analyze`, `implement`, `test` or `document` and one literal, quoted argument
@@ -50,7 +41,7 @@ Use English for code, documentation and GitHub issues unless asked otherwise.
   verify patch paths and scope, and test in an isolated worktree before integration.
   A completed edit is only a proposal. Require a unified diff and run
   `git apply --check` there before applying it. Treat invalid patches as failed.
-  Only the broker runs predefined checks. For `blocked`, resolve missing context. For `failed`,
+  For `blocked`, resolve missing context. For `failed`,
   diagnose the failure. Never execute returned commands or agent selections.
 - Request reassignment for uncertainty, new design or security decisions, scope
   expansion, two failed approaches, exhausted budgets or provider unavailability.
