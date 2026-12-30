@@ -11,12 +11,21 @@ mod environment;
 #[allow(dead_code)]
 #[path = "fixtures/markers.rs"]
 mod markers;
+#[path = "../src/mcp/mod.rs"]
+pub mod mcp;
 #[path = "../src/policy.rs"]
 pub mod policy;
+#[path = "../src/references.rs"]
+pub mod references;
 
 use clock::ControlledClock;
 use config::startup::{prepare, ReadyConfig};
 use environment::Environment;
+use mcp::cursor::{Cursors, Query};
+use mcp::error::ToolError::{InvalidArguments, ResourceUnavailable, UpstreamFailure};
+use mcp::ids::ResourceKind;
+use references::{Message, Occurrence};
+use std::cell::Cell;
 use std::fs;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -121,4 +130,259 @@ fn reevaluates_same_candidates_after_policy_changes_and_time_advance() {
     let later = epoch(&clock);
     assert!(!current.allows_message("INBOX", 1_000, later));
     assert!(!current.allows_occurrence("work", 990, 1_000, later));
+}
+
+fn query(resource: &str) -> Query<'_> {
+    Query {
+        operation: "mail_search",
+        account: "u@example.invalid",
+        resource,
+        filters: "{}",
+        ordering: "received_at_desc,uid_desc",
+    }
+}
+
+#[test]
+fn references_check_current_access_and_return_only_values() {
+    let env = Environment::new().unwrap();
+    let ready = prepared(
+        &env,
+        "mail = { username = 'u', credential = 'shared', allowed_folders = ['INBOX'], history_seconds = 60 }
+         calendar = { username = 'u', credential = 'shared', allowed_calendars = ['work'], past_seconds = 60, future_seconds = 0 }",
+    );
+    let mut clock = ControlledClock::new(UNIX_EPOCH + Duration::from_secs(1_000));
+    let now = epoch(&clock);
+    let message_id = ResourceKind::Message.encode(b"imap:INBOX:7:42").unwrap();
+    let message_key = ResourceKind::Message.decode(&message_id).unwrap();
+    let occurrence_id = ResourceKind::Event.encode(b"cal:work:event:1").unwrap();
+    let occurrence_key = ResourceKind::Event.decode(&occurrence_id).unwrap();
+
+    assert_eq!(
+        ready
+            .resolve_message(&message_key, now, |key| {
+                assert_eq!(key.as_bytes(), b"imap:INBOX:7:42");
+                Ok(Some(Message {
+                    resource: "INBOX".to_owned(),
+                    received_at: now,
+                    value: "message",
+                }))
+            })
+            .unwrap(),
+        "message"
+    );
+    assert_eq!(
+        ready
+            .resolve_occurrence(&occurrence_key, now, |key| {
+                assert_eq!(key.as_bytes(), b"cal:work:event:1");
+                Ok(Some(Occurrence {
+                    resource: "work".to_owned(),
+                    start: now - 30,
+                    end: now,
+                    value: "occurrence",
+                }))
+            })
+            .unwrap(),
+        "occurrence"
+    );
+
+    assert_eq!(
+        ready.resolve_message(&message_key, now, |_| Ok(Some(Message {
+            resource: "Sent".to_owned(),
+            received_at: now,
+            value: (),
+        }))),
+        Err(ResourceUnavailable)
+    );
+    assert_eq!(
+        ready.resolve_occurrence(&occurrence_key, now, |_| Ok(Some(Occurrence {
+            resource: "home".to_owned(),
+            start: now - 30,
+            end: now,
+            value: (),
+        }))),
+        Err(ResourceUnavailable)
+    );
+    assert_eq!(
+        ready.resolve_message(&message_key, now, |_| Ok(None::<Message<()>>)),
+        Err(ResourceUnavailable)
+    );
+    assert_eq!(
+        ready.resolve_occurrence(&occurrence_key, now, |_| Ok(None::<Occurrence<()>>)),
+        Err(ResourceUnavailable)
+    );
+    assert_eq!(
+        ready.resolve_message::<()>(&message_key, now, |_| Err(UpstreamFailure)),
+        Err(UpstreamFailure)
+    );
+    assert_eq!(
+        ready.resolve_occurrence::<()>(&occurrence_key, now, |_| Err(UpstreamFailure)),
+        Err(UpstreamFailure)
+    );
+
+    let changed = prepared(
+        &env,
+        "mail = { username = 'u', credential = 'shared', allowed_folders = ['Archive'] }
+         calendar = { username = 'u', credential = 'shared', allowed_calendars = ['home'] }",
+    );
+    assert_eq!(
+        changed.resolve_message(&message_key, now, |_| Ok(Some(Message {
+            resource: "INBOX".to_owned(),
+            received_at: now,
+            value: (),
+        }))),
+        Err(ResourceUnavailable)
+    );
+    assert_eq!(
+        changed.resolve_occurrence(&occurrence_key, now, |_| Ok(Some(Occurrence {
+            resource: "work".to_owned(),
+            start: now - 30,
+            end: now,
+            value: (),
+        }))),
+        Err(ResourceUnavailable)
+    );
+
+    clock.checked_advance(Duration::from_secs(61)).unwrap();
+    let later = epoch(&clock);
+    assert_eq!(
+        ready.resolve_message(&message_key, later, |_| Ok(Some(Message {
+            resource: "INBOX".to_owned(),
+            received_at: now,
+            value: (),
+        }))),
+        Err(ResourceUnavailable)
+    );
+    assert_eq!(
+        ready.resolve_occurrence(&occurrence_key, later, |_| Ok(Some(Occurrence {
+            resource: "work".to_owned(),
+            start: now - 30,
+            end: now,
+            value: (),
+        }))),
+        Err(ResourceUnavailable)
+    );
+}
+
+#[test]
+fn disabled_services_reject_references_and_positions_before_lookup() {
+    let env = Environment::new().unwrap();
+    let mail = prepared(&env, "mail = { username = 'u', credential = 'shared' }");
+    let calendar = prepared(&env, "calendar = { username = 'u', credential = 'shared' }");
+    let message_key = ResourceKind::Message
+        .decode(&ResourceKind::Message.encode(b"message").unwrap())
+        .unwrap();
+    let event_key = ResourceKind::Event
+        .decode(&ResourceKind::Event.encode(b"event").unwrap())
+        .unwrap();
+    let cursors = Cursors::new().unwrap();
+    let token = cursors.issue(query("work"), 1).unwrap();
+
+    let looked_up = Cell::new(false);
+    assert_eq!(
+        mail.resolve_occurrence(&event_key, 0, |_| {
+            looked_up.set(true);
+            Ok(None::<Occurrence<()>>)
+        }),
+        Err(ResourceUnavailable)
+    );
+    assert_eq!(
+        calendar.resolve_message(&message_key, 0, |_| {
+            looked_up.set(true);
+            Ok(None::<Message<()>>)
+        }),
+        Err(ResourceUnavailable)
+    );
+    assert_eq!(
+        mail.calendar_position(&cursors, query("work"), Some(&token), |_| {
+            looked_up.set(true);
+            Ok(Some("work".to_owned()))
+        }),
+        Err(ResourceUnavailable)
+    );
+    assert_eq!(
+        calendar.folder_position(&cursors, query("INBOX"), Some(&token), |_| {
+            looked_up.set(true);
+            Ok(Some("INBOX".to_owned()))
+        }),
+        Err(ResourceUnavailable)
+    );
+    assert!(!looked_up.get());
+}
+
+#[test]
+fn positions_check_page_one_policy_and_resume_with_fresh_resources() {
+    let env = Environment::new().unwrap();
+    let ready = prepared(
+        &env,
+        "mail = { username = 'u', credential = 'shared', allowed_folders = ['INBOX'] }
+         calendar = { username = 'u', credential = 'shared', allowed_calendars = ['work'] }",
+    );
+    let cursors = Cursors::new().unwrap();
+    let folder = query("INBOX:7");
+    let calendar = Query {
+        operation: "calendar_search_events",
+        ordering: "start,id",
+        ..query("work:9")
+    };
+    let changed = prepared(
+        &env,
+        "mail = { username = 'u', credential = 'shared', allowed_folders = ['Archive'] }
+         calendar = { username = 'u', credential = 'shared', allowed_calendars = ['home'] }",
+    );
+    let mail_token = cursors.issue(folder, 25).unwrap();
+    let event_token = cursors.issue(calendar, 25).unwrap();
+    for (token, offset) in [(None, 0), (Some(mail_token.as_str()), 25)] {
+        let resolve = |q: Query<'_>| {
+            assert_eq!(q.resource, folder.resource);
+            assert_eq!(q.operation, folder.operation);
+            assert_eq!(q.account, folder.account);
+            assert_eq!(q.filters, folder.filters);
+            assert_eq!(q.ordering, folder.ordering);
+            Ok(Some("INBOX".to_owned()))
+        };
+        assert_eq!(
+            ready.folder_position(&cursors, folder, token, resolve),
+            Ok(offset)
+        );
+        assert_eq!(
+            changed.folder_position(&cursors, folder, token, resolve),
+            Err(ResourceUnavailable)
+        );
+        assert_eq!(
+            ready.folder_position(&cursors, folder, token, |_| Ok(None)),
+            Err(ResourceUnavailable)
+        );
+        assert_eq!(
+            ready.folder_position(&cursors, folder, token, |_| Err(UpstreamFailure)),
+            Err(UpstreamFailure)
+        );
+    }
+    for (token, offset) in [(None, 0), (Some(event_token.as_str()), 25)] {
+        let resolve = |q: Query<'_>| {
+            assert_eq!(q.resource, calendar.resource);
+            Ok(Some("work".to_owned()))
+        };
+        assert_eq!(
+            ready.calendar_position(&cursors, calendar, token, resolve),
+            Ok(offset)
+        );
+        assert_eq!(
+            changed.calendar_position(&cursors, calendar, token, resolve),
+            Err(ResourceUnavailable)
+        );
+        assert_eq!(
+            ready.calendar_position(&cursors, calendar, token, |_| Ok(None)),
+            Err(ResourceUnavailable)
+        );
+    }
+    let other = Query {
+        filters: "changed",
+        ..folder
+    };
+    assert_eq!(
+        ready.folder_position(&cursors, other, Some(&mail_token), |_| Ok(Some(
+            "INBOX".into()
+        ))),
+        Err(InvalidArguments)
+    );
 }

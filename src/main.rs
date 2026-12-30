@@ -1,6 +1,8 @@
 pub mod authorization;
 pub mod config;
+pub mod mcp;
 pub mod policy;
+pub mod references;
 
 use std::{env, process::ExitCode};
 
