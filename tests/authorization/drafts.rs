@@ -296,3 +296,44 @@ fn insufficient_response_budget_stops_before_lookup() {
     );
     assert!(adapter.calls.is_empty());
 }
+
+#[test]
+fn draft_creation_never_grants_access_to_the_destination() {
+    const TARGET: &str = "private-marker/Drafts";
+    let env = Environment::new().unwrap();
+    for folders in ["[]", "['INBOX']"] {
+        let ready = mail_ready(&env, &format!("allowed_folders = {folders}"));
+        let adapter = |outcome| {
+            Adapter::new(outcome).with_destination(Destination::Configured(TARGET.into()))
+        };
+        let mut create = adapter(DraftOutcome::Confirmed);
+        saved(ready.save_draft(DraftRequest::New(&new_args()), 100, 0, &mut create));
+        assert_eq!(create.appended.as_deref(), Some(TARGET));
+        assert!(!ready.allows_folder(TARGET));
+        let rows = [message(TARGET, 100, 1)];
+        assert_eq!(ready.message_count(&rows, 100), 0);
+        assert!(ready
+            .message_candidates(&rows, 100, 0, PageSize::new(None).unwrap())
+            .is_empty());
+
+        let reply = reply_args("previously-issued");
+        let forward = forward_args("previously-issued");
+        assert_eq!(
+            ready.resolve_message(&reply.message, 100, |_| Ok(Some(message(TARGET, 100, 1)))),
+            Err(ResourceUnavailable)
+        );
+        for request in [DraftRequest::Reply(&reply), DraftRequest::Forward(&forward)] {
+            let mut source = adapter(DraftOutcome::Confirmed).with_message(TARGET, 100);
+            let denied = error(ready.save_draft(request, 100, 0, &mut source));
+            assert_eq!(denied, ResourceUnavailable);
+            assert!(!denied.message().contains(TARGET));
+            assert_eq!(source.calls, ["message"]);
+        }
+
+        let mut uncertain = adapter(DraftOutcome::Unknown);
+        let err = error(ready.save_draft(DraftRequest::New(&new_args()), 100, 0, &mut uncertain));
+        assert_eq!(err, DraftStatusUnknown);
+        assert!(!err.message().contains(TARGET));
+        assert_eq!(uncertain.calls("append"), 1);
+    }
+}
