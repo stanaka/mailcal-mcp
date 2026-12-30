@@ -2,6 +2,7 @@ pub mod authorization;
 pub mod availability;
 pub mod config;
 pub mod derived;
+pub mod draft_access;
 pub mod mcp;
 pub mod policy;
 pub mod references;

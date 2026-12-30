@@ -9,6 +9,8 @@ mod clock;
 mod config;
 #[path = "../src/derived.rs"]
 pub mod derived;
+#[path = "../src/draft_access.rs"]
+mod draft_access;
 #[allow(dead_code)]
 #[path = "common/environment.rs"]
 mod environment;
@@ -26,7 +28,9 @@ use clock::ControlledClock;
 use config::startup::{prepare, ReadyConfig};
 use environment::Environment;
 use mcp::cursor::{Cursors, Query};
-use mcp::error::ToolError::{InvalidArguments, ResourceUnavailable, UpstreamFailure};
+use mcp::error::ToolError::{
+    DraftStatusUnknown, InvalidArguments, ResourceUnavailable, ToolUnavailable, UpstreamFailure,
+};
 use mcp::ids::ResourceKind;
 use mcp::limits::{Framing, PageSize};
 use references::{Message, Occurrence};
@@ -524,3 +528,5 @@ fn derived_authorization_filters_before_counts_offsets_and_lookahead() {
 
 #[path = "authorization/availability.rs"]
 mod availability_tests;
+#[path = "authorization/drafts.rs"]
+mod draft_tests;

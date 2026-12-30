@@ -421,6 +421,38 @@ actual `DraftOutcome`. Only definitive rejection is `Rejected`. If APPEND
 may have succeeded without confirmation, use `Unknown` and never retry
 automatically. See Tool errors below. The runtime handlers are pending.
 
+## Draft authorization and adapter boundary
+
+`ReadyConfig::save_draft` accepts a borrowed `DraftRequest` (`New`, `Reply` or
+`Forward`), derives the exact tool name and current `Capabilities`, and calls
+`Capabilities::prepare_draft_result` before any adapter work. Disabled draft
+tools return `ToolUnavailable` without invoking the adapter. Draft creation is
+independent of folder read allowlists, and the destination is never checked
+against the folder read policy.
+
+For reply and forward requests, the trusted `DraftAdapter::message` method
+returns current `Message<Source>` metadata only. `save_draft` resolves it
+through `ReadyConfig::resolve_message` and the current source policy. Missing,
+stale, expired or inaccessible sources return `ResourceUnavailable` before
+`prepare` or `append`, and no source content is read before authorization.
+
+`DraftAdapter::destination` returns `None` for missing or ambiguous resolution
+and otherwise `Destination::Configured` or `Destination::SpecialUse` only from
+unambiguous trusted account resolution. `save_draft` validates the name with
+`config::services::valid_identifier`. Missing, invalid or ambiguous destinations
+return `ResourceUnavailable`. No raw destination is returned or logged.
+
+`DraftAdapter::prepare(request, source)` is trusted to enforce current sender
+authorization, validate headers and compose the draft before any write.
+Use only the authorized source handle for reads. Copy attachments only on
+explicit request and recheck access before copying. Its
+error stops before APPEND. `save_draft` then calls `append(destination,
+prepared)` exactly once, consumes the prepared response budget with
+`PreparedDraft::resolve`, and returns `DraftResult`. It never retries, logs
+destination names or exposes prepared details. The adapter owns protocol and
+MIME work. This policy layer contains no protocol client, sender configuration
+or MIME implementation.
+
 ## Tool errors
 
 `ToolError` supplies a fixed code (up to 32 bytes), message (up to 96 bytes)
