@@ -1,6 +1,6 @@
 use super::{
     credential_directory, load_credential,
-    services::{parse_with_overrides, Account, ConfigError},
+    services::{parse_with_overrides, Account, ConfigError, ReadPolicy},
     Credential, CredentialError, CredentialName,
 };
 use std::{collections::HashMap, fmt, path::Path, sync::Arc};
@@ -16,6 +16,7 @@ pub struct ReadyConfig {
 pub struct ReadyAccount {
     pub username: String,
     pub credential: Arc<Credential>,
+    pub read_policy: ReadPolicy,
 }
 
 impl fmt::Debug for ReadyAccount {
@@ -66,6 +67,7 @@ pub fn prepare(
         Ok(ReadyAccount {
             username: account.username,
             credential: resolve(account.credential)?,
+            read_policy: account.read_policy,
         })
     };
     Ok(ReadyConfig {

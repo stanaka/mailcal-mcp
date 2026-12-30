@@ -1,5 +1,5 @@
 use super::CredentialName;
-use std::fmt;
+use std::{collections::BTreeSet, fmt};
 use toml::{Table, Value};
 
 #[derive(Debug)]
@@ -13,6 +13,33 @@ pub struct Services {
 pub struct Account {
     pub username: String,
     pub credential: CredentialName,
+    pub read_policy: ReadPolicy,
+}
+
+pub struct ReadPolicy {
+    allowed: Option<BTreeSet<String>>,
+}
+
+impl ReadPolicy {
+    pub fn allows(&self, identifier: &str) -> bool {
+        if !valid_identifier(identifier) {
+            return false;
+        }
+        match &self.allowed {
+            Some(allowed) => allowed.contains(identifier),
+            None => true,
+        }
+    }
+}
+
+impl fmt::Debug for ReadPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ReadPolicy([redacted])")
+    }
+}
+
+fn valid_identifier(value: &str) -> bool {
+    value.len() <= 4096 && !value.trim().is_empty() && !value.contains(char::is_control)
 }
 
 impl fmt::Debug for Account {
@@ -61,8 +88,14 @@ pub fn parse_with_overrides(
 }
 
 fn validate(mut table: Table) -> Result<Services, ConfigError> {
-    let mail = table.remove("mail").map(account).transpose()?;
-    let calendar = table.remove("calendar").map(account).transpose()?;
+    let mail = table
+        .remove("mail")
+        .map(|value| account(value, "allowed_folders"))
+        .transpose()?;
+    let calendar = table
+        .remove("calendar")
+        .map(|value| account(value, "allowed_calendars"))
+        .transpose()?;
     let draft_creation = match table.remove("draft_creation") {
         Some(Value::Boolean(enabled)) => enabled,
         None => false,
@@ -89,7 +122,7 @@ fn validate(mut table: Table) -> Result<Services, ConfigError> {
     })
 }
 
-fn account(value: Value) -> Result<Account, ConfigError> {
+fn account(value: Value, allowlist_field: &str) -> Result<Account, ConfigError> {
     let Value::Table(mut fields) = value else {
         return Err(InvalidFields);
     };
@@ -100,12 +133,35 @@ fn account(value: Value) -> Result<Account, ConfigError> {
         return Err(InvalidUsername);
     }
     let credential = credential(fields.remove("credential").ok_or(InvalidFields)?)?;
+    let read_policy = read_policy(fields.remove(allowlist_field))?;
     if !fields.is_empty() {
         return Err(InvalidFields);
     }
     Ok(Account {
         username,
         credential,
+        read_policy,
+    })
+}
+
+fn read_policy(value: Option<Value>) -> Result<ReadPolicy, ConfigError> {
+    let Some(value) = value else {
+        return Ok(ReadPolicy { allowed: None });
+    };
+    let Value::Array(values) = value else {
+        return Err(InvalidFields);
+    };
+    let mut allowed = BTreeSet::new();
+    for value in values {
+        let Value::String(identifier) = value else {
+            return Err(InvalidFields);
+        };
+        if !valid_identifier(&identifier) || !allowed.insert(identifier) {
+            return Err(InvalidFields);
+        }
+    }
+    Ok(ReadPolicy {
+        allowed: Some(allowed),
     })
 }
 
@@ -126,4 +182,96 @@ fn minimal_mail_configuration_defaults_to_read_only() {
     let mail = services.mail.unwrap();
     assert_eq!(mail.username, "user");
     assert_eq!(mail.credential.as_str(), "name");
+}
+
+#[test]
+fn read_allowlists_are_independent_exact_and_default_to_all() {
+    let omitted =
+        parse("[mail]\nusername='u'\ncredential='c'\n[calendar]\nusername='u'\ncredential='c'")
+            .unwrap();
+    let mail = omitted.mail.unwrap();
+    let calendar = omitted.calendar.unwrap();
+    assert!(mail.read_policy.allows("INBOX"));
+    assert!(mail.read_policy.allows("Archive/2025"));
+    assert!(calendar.read_policy.allows("work"));
+    assert!(!mail.read_policy.allows(""));
+    assert!(!mail.read_policy.allows("  "));
+    assert!(!mail.read_policy.allows("bad\nname"));
+    assert!(!mail.read_policy.allows(&"x".repeat(4097)));
+
+    let restricted = parse(
+        "draft_creation=true\n[mail]\nusername='u'\ncredential='c'\nallowed_folders=['INBOX','Archive/2025']\n[calendar]\nusername='u'\ncredential='c'\nallowed_calendars=['Work']",
+    )
+    .unwrap();
+    assert!(restricted.draft_creation);
+    let mail = restricted.mail.unwrap();
+    assert!(mail.read_policy.allows("INBOX"));
+    assert!(mail.read_policy.allows("Archive/2025"));
+    assert!(!mail.read_policy.allows("inbox"));
+    assert!(!mail.read_policy.allows("Archive/*"));
+    assert!(!mail.read_policy.allows("Archive/2025 "));
+    assert!(!mail.read_policy.allows("Drafts"));
+    let calendar = restricted.calendar.unwrap();
+    assert!(calendar.read_policy.allows("Work"));
+    assert!(!calendar.read_policy.allows("work"));
+    assert!(!calendar.read_policy.allows("Work Calendar"));
+    assert!(!calendar.read_policy.allows("Other"));
+
+    let inbox_only =
+        parse("draft_creation=true\nmail={username='u',credential='c',allowed_folders=['INBOX']}")
+            .unwrap();
+    assert!(inbox_only.draft_creation);
+    let policy = inbox_only.mail.unwrap().read_policy;
+    assert!(policy.allows("INBOX"));
+    assert!(!policy.allows("INBOX/Sub"));
+    assert!(!policy.allows("Drafts"));
+
+    let empty = parse(
+        "draft_creation=true\nmail={username='u',credential='c',allowed_folders=[]}\ncalendar={username='u',credential='c',allowed_calendars=[]}",
+    )
+    .unwrap();
+    assert!(empty.draft_creation);
+    assert!(!empty.mail.unwrap().read_policy.allows("INBOX"));
+    assert!(!empty.calendar.unwrap().read_policy.allows("work"));
+}
+
+#[test]
+fn rejects_malformed_and_cross_service_allowlists_with_exact_bounds() {
+    let exact_bytes = "é".repeat(2048);
+    let valid = parse(&format!(
+        "mail={{username='u',credential='c',allowed_folders=['{exact_bytes}']}}"
+    ))
+    .unwrap();
+    assert!(valid.mail.unwrap().read_policy.allows(&exact_bytes));
+
+    let over_bytes = "é".repeat(2049);
+    let over_ascii = "x".repeat(4097);
+    for input in [
+        "mail={username='u',credential='c',allowed_folders='INBOX'}".to_string(),
+        "mail={username='u',credential='c',allowed_folders=[1]}".to_string(),
+        "mail={username='u',credential='c',allowed_folders=true}".to_string(),
+        "mail={username='u',credential='c',allowed_folders=['']}".to_string(),
+        "mail={username='u',credential='c',allowed_folders=['  ']}".to_string(),
+        "mail={username='u',credential='c',allowed_folders=[\"bad\\tname\"]}".to_string(),
+        "mail={username='u',credential='c',allowed_folders=['INBOX','INBOX']}".to_string(),
+        format!("mail={{username='u',credential='c',allowed_folders=['{over_bytes}']}}"),
+        format!("mail={{username='u',credential='c',allowed_folders=['{over_ascii}']}}"),
+        "mail={username='u',credential='c',allowed_calendars=['INBOX']}".to_string(),
+        "calendar={username='u',credential='c',allowed_folders=['work']}".to_string(),
+        "calendar={username='u',credential='c',allowed_calendars=['Work','Work']}".to_string(),
+    ] {
+        let error = parse(&input).unwrap_err();
+        assert_eq!(error, InvalidFields);
+    }
+}
+
+#[test]
+fn read_policy_debug_is_redacted() {
+    let services =
+        parse("mail={username='u',credential='c',allowed_folders=['secret-folder-marker']}")
+            .unwrap();
+    assert!(!format!("{services:#?}").contains("secret-folder-marker"));
+    let mail = services.mail.unwrap();
+    assert_eq!(format!("{:?}", mail.read_policy), "ReadPolicy([redacted])");
+    assert!(!format!("{mail:?}").contains("secret-folder-marker"));
 }
