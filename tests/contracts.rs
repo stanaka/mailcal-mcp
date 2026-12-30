@@ -50,21 +50,7 @@ fn current_lookup_precedes_parsing() {
         }
     }
     for tool in ALL.list().filter(|t| !LISTS.contains(&t.name)) {
-        if matches!(
-            tool.name,
-            MAIL_GET
-                | MAIL_SEARCH
-                | DRAFT
-                | REPLY_DRAFT
-                | CALENDAR_GET_EVENT
-                | CAL_SEARCH
-                | CAL_FREE_BUSY
-                | SLOTS
-        ) {
-            assert!(ALL.input_schema(tool.name).unwrap().is_some());
-        } else {
-            assert_eq!(ALL.input_schema(tool.name), Ok(None));
-        }
+        assert!(ALL.input_schema(tool.name).unwrap().is_some());
         assert!(matches!(ALL.decode_list(tool.name, b"{}"), Ok(None)));
     }
 }
@@ -2698,6 +2684,7 @@ fn slot_results_require_complete_coverage_and_exact_ordered_alternatives() {
 
 const DRAFT: &str = "mail_create_draft";
 const REPLY_DRAFT: &str = "mail_create_reply_draft";
+const FORWARD_DRAFT: &str = "mail_create_forward_draft";
 
 fn new_draft() -> serde_json::Value {
     json!({"to":["a.b+tag@example.invalid"],"subject":"","body":"plain\ntext"})
@@ -3018,6 +3005,246 @@ fn reply_draft_accepts_ids_body_and_input_size_boundaries() {
     let mut bad = new_reply();
     bad["message_id"] = json!(format!("{max_message}00"));
     reject_reply(&bad.to_string());
+}
+
+fn new_forward() -> serde_json::Value {
+    json!({
+        "message_id": "v1.message.01ff",
+        "to": ["a.b+tag@example.invalid"],
+        "body": "plain\ntext"
+    })
+}
+
+#[test]
+fn forward_draft_requires_both_flags_and_only_accepts_forward_tool() {
+    for caps in [
+        Capabilities { mail: false, ..ALL },
+        Capabilities {
+            draft_creation: false,
+            ..ALL
+        },
+    ] {
+        assert_eq!(caps.input_schema(FORWARD_DRAFT), Err(ToolUnavailable));
+        assert!(matches!(
+            caps.decode_mail_create_forward_draft(FORWARD_DRAFT, b"bad"),
+            Err(ToolUnavailable)
+        ));
+    }
+    assert_eq!(
+        ALL.input_schema("mail_create_forward_draft "),
+        Err(ToolUnavailable)
+    );
+    assert!(matches!(
+        ALL.decode_mail_create_forward_draft("mail_create_forward_draft ", b""),
+        Err(ToolUnavailable)
+    ));
+    for t in ALL.list().filter(|t| t.name != FORWARD_DRAFT) {
+        assert!(matches!(
+            ALL.decode_mail_create_forward_draft(t.name, b"bad"),
+            Ok(None)
+        ));
+    }
+    let schema = ALL.input_schema(FORWARD_DRAFT).unwrap().unwrap();
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(schema["required"], json!(["message_id", "to", "body"]));
+    let props = schema["properties"].as_object().unwrap();
+    assert_eq!(props.len(), 7);
+    assert_eq!(
+        props["message_id"]["pattern"],
+        r"^v1\.message\.(?:[0-9a-f]{2}){1,1024}$"
+    );
+    assert_eq!(
+        props["identity_id"]["pattern"],
+        r"^v1\.identity\.(?:[0-9a-f]{2}){1,1024}$"
+    );
+    assert_eq!(props["to"]["minItems"], 1);
+    assert_eq!(props["to"]["maxItems"], 50);
+    assert_eq!(props["cc"]["minItems"], 0);
+    assert_eq!(props["bcc"]["minItems"], 0);
+    assert_eq!(props["include_attachments"], json!({"type": "boolean"}));
+    assert_eq!(props["body"]["maxLength"], 131072);
+    assert_eq!(props["body"]["pattern"], r"^[^\u0000]*$");
+    let mut req = new_forward();
+    for k in ["message_id", "to", "body"] {
+        let mut missing = req.clone();
+        missing.as_object_mut().unwrap().remove(k);
+        reject_forward(&missing.to_string());
+    }
+    let args = ALL
+        .decode_mail_create_forward_draft(FORWARD_DRAFT, req.to_string().as_bytes())
+        .unwrap()
+        .unwrap();
+    assert_eq!(args.message.as_bytes(), &[1, 255]);
+    assert!(args.identity.is_none());
+    assert!(args.cc.is_empty() && args.bcc.is_empty());
+    assert!(!args.include_attachments);
+    assert_eq!(args.to, ["a.b+tag@example.invalid"]);
+    assert_eq!(args.body, "plain\ntext");
+    req["message_id"] = json!("v1.message.0a");
+    req["identity_id"] = json!("v1.identity.0a");
+    req["cc"] = json!(["other@example.invalid"]);
+    req["bcc"] = json!(["hidden@example.invalid"]);
+    req["include_attachments"] = json!(true);
+    req["body"] = json!("");
+    let args = ALL
+        .decode_mail_create_forward_draft(FORWARD_DRAFT, req.to_string().as_bytes())
+        .unwrap()
+        .unwrap();
+    assert_eq!(args.message.as_bytes(), &[10]);
+    assert_eq!(args.identity.unwrap().as_bytes(), &[10]);
+    assert_eq!(args.cc, ["other@example.invalid"]);
+    assert_eq!(args.bcc, ["hidden@example.invalid"]);
+    assert!(args.include_attachments);
+    assert_eq!(args.body, "");
+}
+
+fn reject_forward(raw: &str) {
+    let e = ALL
+        .decode_mail_create_forward_draft(FORWARD_DRAFT, raw.as_bytes())
+        .err()
+        .unwrap();
+    assert_eq!(e, InvalidArguments);
+    redaction::check_diagnostics(format!("{e} {e:?}").as_bytes()).unwrap();
+}
+
+#[test]
+fn forward_draft_rejects_nulls_duplicates_ids_unknown_fields_and_bad_body() {
+    reject_forward("");
+    reject_forward("[]");
+    reject_forward("{");
+    reject_forward("null");
+    reject_forward(&format!("{}x", new_forward()));
+    reject_forward(
+        r#"{"message_id":"v1.message.01","to":["a@b"],"body":"","message_id":"v1.message.02"}"#,
+    );
+    reject_forward(r#"{"message_id":"v1.message.01","to":["a@b"],"body":"","to":["c@d"]}"#);
+    reject_forward(
+        r#"{"message_id":"v1.message.01","to":["a@b"],"body":"","cc":["c@d"],"cc":["e@f"]}"#,
+    );
+    reject_forward(
+        r#"{"message_id":"v1.message.01","to":["a@b"],"body":"","bcc":["c@d"],"bcc":["e@f"]}"#,
+    );
+    reject_forward(
+        r#"{"message_id":"v1.message.01","to":["a@b"],"body":"","identity_id":"v1.identity.01","identity_id":"v1.identity.02"}"#,
+    );
+    reject_forward(
+        r#"{"message_id":"v1.message.01","to":["a@b"],"body":"","include_attachments":false,"include_attachments":true}"#,
+    );
+    reject_forward(r#"{"message_id":"v1.message.01","to":["a@b"],"body":"","body":"dup"}"#);
+    for (key, value) in [
+        ("message_id", json!(null)),
+        ("identity_id", json!(null)),
+        ("to", json!(null)),
+        ("cc", json!(null)),
+        ("bcc", json!(null)),
+        ("include_attachments", json!(null)),
+        ("body", json!(null)),
+        ("message_id", json!("v1.identity.01")),
+        ("message_id", json!("v1.message.0")),
+        ("message_id", json!("v1.message.AB")),
+        ("message_id", json!("v1.message.")),
+        ("message_id", json!("v1.message.01 ")),
+        ("message_id", json!("")),
+        ("identity_id", json!("v1.message.01")),
+        ("identity_id", json!("v1.identity.0")),
+        ("to", json!([])),
+        ("to", json!("a@b")),
+        ("to", json!([null])),
+        ("cc", json!("a@b")),
+        ("bcc", json!([null])),
+        ("include_attachments", json!("true")),
+        ("include_attachments", json!(1)),
+        ("subject", json!("x")),
+        ("headers", json!({})),
+        ("attachments", json!([])),
+        ("attachment_data", json!([])),
+        ("from", json!("a@b")),
+        ("reply_all", json!(true)),
+        ("send", json!(true)),
+        ("body", json!("x\0y")),
+        ("body", json!("x".repeat(131073))),
+    ] {
+        let mut req = new_forward();
+        req[key] = value;
+        reject_forward(&req.to_string());
+    }
+    for key in ["to", "cc", "bcc"] {
+        for addr in [
+            "",
+            "a",
+            "@a",
+            "a@",
+            "a@@b",
+            "a@-b",
+            "a@b-",
+            "a@b..c",
+            "a..b@c",
+            "a.@b",
+            ".a@b",
+            "a@b,c@d",
+            "A <a@b>",
+            "a@b\r\nCc:x@y",
+            "a@b\0",
+            "文@b",
+            &format!("{}@b", "x".repeat(65)),
+            &format!("x@{}", "a".repeat(64)),
+        ] {
+            let mut req = new_forward();
+            req[key] = json!([addr]);
+            reject_forward(&req.to_string());
+        }
+    }
+    let invalid_utf8 = [b'{', 0xff, b'}'];
+    let e = ALL
+        .decode_mail_create_forward_draft(FORWARD_DRAFT, &invalid_utf8)
+        .err()
+        .unwrap();
+    assert_eq!(e, InvalidArguments);
+    redaction::check_diagnostics(format!("{e} {e:?}").as_bytes()).unwrap();
+}
+
+#[test]
+fn forward_draft_accepts_ids_recipients_body_and_input_size_boundaries() {
+    let max_message = format!("v1.message.{}", "ab".repeat(1024));
+    let max_identity = format!("v1.identity.{}", "ab".repeat(1024));
+    let mut req = new_forward();
+    req["message_id"] = json!(max_message);
+    req["identity_id"] = json!(max_identity);
+    req["cc"] = json!(["c@d.invalid"]);
+    req["bcc"] = json!(vec!["hidden@example.invalid"; 48]);
+    req["include_attachments"] = json!(true);
+    for body in [String::new(), "文".repeat(131072), "line\r\n\t".to_owned()] {
+        req["body"] = json!(body);
+        let mut raw = serde_json::to_vec(&req).unwrap();
+        raw.resize(1 << 20, b' ');
+        let args = ALL
+            .decode_mail_create_forward_draft(FORWARD_DRAFT, &raw)
+            .unwrap()
+            .unwrap();
+        assert_eq!(args.message.as_bytes().len(), 1024);
+        assert_eq!(args.identity.unwrap().as_bytes().len(), 1024);
+        assert_eq!(args.to.len() + args.cc.len() + args.bcc.len(), 50);
+        assert!(args.include_attachments);
+        assert_eq!(args.body, req["body"].as_str().unwrap());
+        raw.push(b' ');
+        assert_eq!(
+            ALL.decode_mail_create_forward_draft(FORWARD_DRAFT, &raw)
+                .err(),
+            Some(InvalidArguments)
+        );
+    }
+    req["bcc"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("extra@example.invalid"));
+    reject_forward(&req.to_string());
+    req["bcc"].as_array_mut().unwrap().remove(48);
+    let mut bad = req.clone();
+    bad["message_id"] = json!(format!("{max_message}00"));
+    reject_forward(&bad.to_string());
+    bad = req.clone();
+    bad["identity_id"] = json!(format!("{max_identity}00"));
+    reject_forward(&bad.to_string());
 }
 
 #[test]

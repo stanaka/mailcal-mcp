@@ -348,6 +348,34 @@ identify an unambiguous Drafts destination before APPEND. Creation
 grants no read permission. See Draft results and Tool errors below for
 uncertain writes.
 
+## Forward draft arguments
+
+Call `Capabilities::input_schema` for discovery and
+`Capabilities::decode_mail_create_forward_draft` with current mail and draft
+creation permissions and the original JSON object (at most 1 MiB).
+For example,
+`{"message_id":"v1.message.00af","to":["person@example.invalid"],"body":"FYI"}`
+requests a plain-text forward draft. The tool never sends or edits mail.
+
+`message_id` is the required opaque ID of the source message. Supply a
+nonempty `to` array. Optional `cc` and `bcc` default to empty arrays, and at
+most 50 recipients are allowed in total. Recipient syntax matches new drafts.
+`body` is required and may be empty, using the same 131072-scalar no-NUL
+limit. Optional `identity_id` uses the same opaque identity form as new
+drafts. The optional boolean `include_attachments` defaults to false.
+Only an explicit true requests attachment copying. Callers cannot supply
+a subject, headers or attachment data. Unknown fields are rejected along with nulls and
+duplicates. Treat all content as inert. Never log arguments, addresses or
+parser errors.
+
+The decoded source and identity IDs grant no access or sender permission.
+The pending #10 handler must recheck current source access and policy before
+reading or copying the message or any attachments. It must enforce sender
+policy for explicit and inferred identities, validate encoded headers and
+identify an unambiguous Drafts destination before APPEND. Creation grants no
+read permission. See Draft results and Tool errors below for uncertain
+writes.
+
 ## Draft results
 
 All three draft tools return only `{"saved":true}` after confirmed APPEND,
