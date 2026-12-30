@@ -55,6 +55,7 @@ fn current_lookup_precedes_parsing() {
             MAIL_GET
                 | MAIL_SEARCH
                 | DRAFT
+                | REPLY_DRAFT
                 | CALENDAR_GET_EVENT
                 | CAL_SEARCH
                 | CAL_FREE_BUSY
@@ -2696,6 +2697,7 @@ fn slot_results_require_complete_coverage_and_exact_ordered_alternatives() {
 }
 
 const DRAFT: &str = "mail_create_draft";
+const REPLY_DRAFT: &str = "mail_create_reply_draft";
 
 fn new_draft() -> serde_json::Value {
     json!({"to":["a.b+tag@example.invalid"],"subject":"","body":"plain\ntext"})
@@ -2857,6 +2859,165 @@ fn draft_accepts_exact_mailbox_and_unicode_boundaries() {
         reject_draft(&bad.to_string());
     }
     reject_draft(&format!("{}x", new_draft()));
+}
+
+fn new_reply() -> serde_json::Value {
+    json!({"message_id": "v1.message.01ff", "body": "plain\ntext"})
+}
+
+#[test]
+fn reply_draft_requires_both_flags_and_only_accepts_reply_tool() {
+    for caps in [
+        Capabilities { mail: false, ..ALL },
+        Capabilities {
+            draft_creation: false,
+            ..ALL
+        },
+    ] {
+        assert_eq!(caps.input_schema(REPLY_DRAFT), Err(ToolUnavailable));
+        assert!(matches!(
+            caps.decode_mail_create_reply_draft(REPLY_DRAFT, b"bad"),
+            Err(ToolUnavailable)
+        ));
+    }
+    assert_eq!(
+        ALL.input_schema("mail_create_reply_draft "),
+        Err(ToolUnavailable)
+    );
+    assert!(matches!(
+        ALL.decode_mail_create_reply_draft("mail_create_reply_draft ", b""),
+        Err(ToolUnavailable)
+    ));
+    for t in ALL.list().filter(|t| t.name != REPLY_DRAFT) {
+        assert!(matches!(
+            ALL.decode_mail_create_reply_draft(t.name, b"bad"),
+            Ok(None)
+        ));
+    }
+    let schema = ALL.input_schema(REPLY_DRAFT).unwrap().unwrap();
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(schema["required"], json!(["message_id", "body"]));
+    let props = schema["properties"].as_object().unwrap();
+    assert_eq!(props.len(), 4);
+    assert_eq!(
+        props["message_id"]["pattern"],
+        r"^v1\.message\.(?:[0-9a-f]{2}){1,1024}$"
+    );
+    assert_eq!(props["reply_all"], json!({"type": "boolean"}));
+    assert_eq!(props["body"]["pattern"], r"^[^\u0000]*$");
+    assert_eq!(props["body"]["maxLength"], 131072);
+    let mut req = new_reply();
+    for k in ["message_id", "body"] {
+        let mut missing = req.clone();
+        missing.as_object_mut().unwrap().remove(k);
+        reject_reply(&missing.to_string());
+    }
+    let args = ALL
+        .decode_mail_create_reply_draft(REPLY_DRAFT, req.to_string().as_bytes())
+        .unwrap()
+        .unwrap();
+    assert_eq!(args.message.as_bytes(), &[1, 255]);
+    assert!(args.identity.is_none());
+    assert!(!args.reply_all);
+    assert_eq!(args.body, "plain\ntext");
+    req["identity_id"] = json!("v1.identity.0a");
+    req["reply_all"] = json!(true);
+    let args = ALL
+        .decode_mail_create_reply_draft(REPLY_DRAFT, req.to_string().as_bytes())
+        .unwrap()
+        .unwrap();
+    assert_eq!(args.identity.unwrap().as_bytes(), &[10]);
+    assert!(args.reply_all);
+}
+
+fn reject_reply(raw: &str) {
+    let e = ALL
+        .decode_mail_create_reply_draft(REPLY_DRAFT, raw.as_bytes())
+        .err()
+        .unwrap();
+    assert_eq!(e, InvalidArguments);
+    redaction::check_diagnostics(format!("{e} {e:?}").as_bytes()).unwrap();
+}
+
+#[test]
+fn reply_draft_rejects_nulls_duplicates_ids_unknown_fields_and_bad_body() {
+    reject_reply("");
+    reject_reply("[]");
+    reject_reply("{");
+    reject_reply(&format!("{}x", new_reply()));
+    reject_reply(r#"{"message_id":"v1.message.01","body":"","message_id":"v1.message.02"}"#);
+    reject_reply(r#"{"message_id":"v1.message.01","body":"","body":"dup"}"#);
+    reject_reply(
+        r#"{"message_id":"v1.message.01","body":"","identity_id":"v1.identity.01","identity_id":"v1.identity.02"}"#,
+    );
+    reject_reply(r#"{"message_id":"v1.message.01","body":"","reply_all":false,"reply_all":true}"#);
+    for (key, value) in [
+        ("message_id", json!(null)),
+        ("identity_id", json!(null)),
+        ("reply_all", json!(null)),
+        ("body", json!(null)),
+        ("message_id", json!("v1.identity.01")),
+        ("message_id", json!("v1.message.0")),
+        ("message_id", json!("v1.message.AB")),
+        ("message_id", json!("v1.message.")),
+        ("message_id", json!("v1.message.01 ")),
+        ("message_id", json!("")),
+        ("identity_id", json!("v1.message.01")),
+        ("identity_id", json!("v1.identity.0")),
+        ("reply_all", json!("true")),
+        ("reply_all", json!(1)),
+        ("headers", json!({})),
+        ("to", json!(["a@b"])),
+        ("cc", json!([])),
+        ("bcc", json!([])),
+        ("subject", json!("x")),
+        ("from", json!("a@b")),
+        ("send", json!(true)),
+        ("attachments", json!([])),
+        ("body", json!("x\0y")),
+        ("body", json!("x".repeat(131073))),
+    ] {
+        let mut req = new_reply();
+        req[key] = value;
+        reject_reply(&req.to_string());
+    }
+    let invalid_utf8 = [b'{', 0xff, b'}'];
+    let e = ALL
+        .decode_mail_create_reply_draft(REPLY_DRAFT, &invalid_utf8)
+        .err()
+        .unwrap();
+    assert_eq!(e, InvalidArguments);
+    redaction::check_diagnostics(format!("{e} {e:?}").as_bytes()).unwrap();
+}
+
+#[test]
+fn reply_draft_accepts_ids_body_and_input_size_boundaries() {
+    let max_message = format!("v1.message.{}", "ab".repeat(1024));
+    let mut req = new_reply();
+    req["message_id"] = json!(max_message);
+    req["identity_id"] = json!(format!("v1.identity.{}", "ab".repeat(1024)));
+    req["reply_all"] = json!(false);
+    for body in [String::new(), "文".repeat(131072), "line\r\n\t".to_owned()] {
+        req["body"] = json!(body);
+        let mut raw = serde_json::to_vec(&req).unwrap();
+        raw.resize(1 << 20, b' ');
+        let args = ALL
+            .decode_mail_create_reply_draft(REPLY_DRAFT, &raw)
+            .unwrap()
+            .unwrap();
+        assert_eq!(args.message.as_bytes().len(), 1024);
+        assert_eq!(args.identity.unwrap().as_bytes().len(), 1024);
+        assert!(!args.reply_all);
+        assert_eq!(args.body, req["body"].as_str().unwrap());
+        raw.push(b' ');
+        assert_eq!(
+            ALL.decode_mail_create_reply_draft(REPLY_DRAFT, &raw).err(),
+            Some(InvalidArguments)
+        );
+    }
+    let mut bad = new_reply();
+    bad["message_id"] = json!(format!("{max_message}00"));
+    reject_reply(&bad.to_string());
 }
 
 #[test]

@@ -324,6 +324,30 @@ encoded headers and resolve an unambiguous Drafts destination before
 APPEND. Creation grants no read permission. See Tool errors below for
 uncertain write outcomes.
 
+## Reply draft arguments
+
+Call `Capabilities::input_schema` for discovery and
+`Capabilities::decode_mail_create_reply_draft` with current mail and draft
+creation permissions and the original JSON object (at most 1 MiB).
+For example, `{"message_id":"v1.message.00af","body":"Meet at noon?"}`
+requests a plain-text reply draft. The tool never sends or edits mail.
+
+`message_id` is the required opaque ID of the source message. `body` is
+required and may be empty. The plain-text limits match new drafts (up to
+131072 scalar values and no NUL). Optional `identity_id` uses the same opaque
+identity form as new drafts. Optional `reply_all` is a boolean and defaults
+to false. Unknown fields, including headers and recipient fields such as `to`,
+`cc` and `bcc`, are rejected along with nulls and duplicates. Treat all
+content as inert. Never log arguments, addresses or parser errors.
+
+The decoded message ID and identity grant no access or sender permission. The
+pending #10 handler must recheck current source access before reading or
+quoting the message. It must enforce sender policy for both explicit and
+inferred identities, resolve recipients, validate encoded headers and
+identify an unambiguous Drafts destination before APPEND. Creation
+grants no read permission. See Draft results and Tool errors below for
+uncertain writes.
+
 ## Draft results
 
 All three draft tools return only `{"saved":true}` after confirmed APPEND,

@@ -119,6 +119,13 @@ pub struct DraftArguments {
     pub body: String,
 }
 
+pub struct ReplyDraftArguments {
+    pub message: UntrustedKey,
+    pub identity: Option<UntrustedKey>,
+    pub reply_all: bool,
+    pub body: String,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
@@ -172,6 +179,17 @@ struct MailCreateDraftInput {
     #[serde(default)]
     bcc: Vec<String>,
     subject: String,
+    body: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MailCreateReplyDraftInput {
+    message_id: String,
+    #[serde(default, deserialize_with = "present")]
+    identity_id: Option<String>,
+    #[serde(default)]
+    reply_all: bool,
     body: String,
 }
 
@@ -587,6 +605,30 @@ fn mail_create_draft_schema() -> Value {
     })
 }
 
+fn mail_create_reply_draft_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["message_id", "body"],
+        "properties": {
+            "identity_id": {
+                "type": "string",
+                "pattern": r"^v1\.identity\.(?:[0-9a-f]{2}){1,1024}$"
+            },
+            "message_id": {
+                "type": "string",
+                "pattern": MESSAGE_PATTERN
+            },
+            "reply_all": {"type": "boolean"},
+            "body": {
+                "type": "string",
+                "maxLength": MAX_BODY,
+                "pattern": DRAFT_BODY_PATTERN
+            }
+        }
+    })
+}
+
 fn mail_search_schema() -> Value {
     json!({
         "type": "object",
@@ -714,6 +756,10 @@ impl Capabilities {
         if name == "mail_create_draft" {
             self.lookup(name).ok_or(ToolError::ToolUnavailable)?;
             return Ok(Some(mail_create_draft_schema()));
+        }
+        if name == "mail_create_reply_draft" {
+            self.lookup(name).ok_or(ToolError::ToolUnavailable)?;
+            return Ok(Some(mail_create_reply_draft_schema()));
         }
         Ok(self.has_list_contract(name)?.then(|| {
             json!({
@@ -1034,6 +1080,40 @@ impl Capabilities {
             cc,
             bcc,
             subject,
+            body,
+        }))
+    }
+
+    pub fn decode_mail_create_reply_draft(
+        self,
+        name: &str,
+        raw: &[u8],
+    ) -> Result<Option<ReplyDraftArguments>, ToolError> {
+        self.lookup(name).ok_or(ToolError::ToolUnavailable)?;
+        if name != "mail_create_reply_draft" {
+            return Ok(None);
+        }
+        if raw.len() > MAX_DRAFT_BYTES || !raw.trim_ascii_start().starts_with(b"{") {
+            return Err(InvalidArguments);
+        }
+        let MailCreateReplyDraftInput {
+            message_id,
+            identity_id,
+            reply_all,
+            body,
+        } = serde_json::from_slice(raw).map_err(|_| InvalidArguments)?;
+        let message = ResourceKind::Message.decode(&message_id)?;
+        let identity = identity_id
+            .as_deref()
+            .map(|id| ResourceKind::Identity.decode(id))
+            .transpose()?;
+        if !valid_draft_body(&body) {
+            return Err(InvalidArguments);
+        }
+        Ok(Some(ReplyDraftArguments {
+            message,
+            identity,
+            reply_all,
             body,
         }))
     }
