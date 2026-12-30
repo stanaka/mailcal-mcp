@@ -34,8 +34,8 @@ fn merged_accounts_share_one_file_without_http() {
     let (_env, root) = fixture();
     fs::write(root.join("shared"), BODY).unwrap();
     let input = format!(
-        "mail = {{ username = '{ACCOUNT}', credential = 'shared' }}
-         calendar = {{ username = '{ADDRESS}', credential = 'unused' }}"
+        "mail = {{ username = '{ACCOUNT}', credential = 'shared', allowed_folders = ['INBOX'] }}
+         calendar = {{ username = '{ADDRESS}', credential = 'unused', allowed_calendars = [] }}"
     );
     let entries = [
         ("MAILCAL_CALENDAR_CREDENTIAL", "shared"),
@@ -44,8 +44,12 @@ fn merged_accounts_share_one_file_without_http() {
     let ready = prepare(&input, &entries, Some(&root), root.parent()).unwrap();
     check_diagnostics(format!("{ready:?}").as_bytes()).unwrap();
     assert!(ready.draft_creation && ready.http_bearer.is_none());
+    assert!(!format!("{ready:?}").contains("INBOX"));
     let mail = ready.mail.unwrap();
+    assert!(mail.read_policy.allows("INBOX"));
+    assert!(!mail.read_policy.allows("Drafts"));
     let calendar = ready.calendar.unwrap();
+    assert!(!calendar.read_policy.allows("work"));
     assert!(mail.username == ACCOUNT && calendar.username == ADDRESS);
     assert!(mail.credential.expose_secret() == BODY);
     assert!(Arc::ptr_eq(&mail.credential, &calendar.credential));
