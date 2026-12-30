@@ -1,19 +1,21 @@
 use super::CredentialName;
+use crate::policy::{CalendarPolicy, MailPolicy};
 use std::{collections::BTreeSet, fmt};
 use toml::{Table, Value};
 
 #[derive(Debug)]
 pub struct Services {
-    pub mail: Option<Account>,
-    pub calendar: Option<Account>,
+    pub mail: Option<Account<MailPolicy>>,
+    pub calendar: Option<Account<CalendarPolicy>>,
     pub draft_creation: bool,
     pub http_bearer_credential: Option<CredentialName>,
 }
 
-pub struct Account {
+pub struct Account<P> {
     pub username: String,
     pub credential: CredentialName,
     pub read_policy: ReadPolicy,
+    pub time_policy: P,
 }
 
 pub struct ReadPolicy {
@@ -42,7 +44,7 @@ fn valid_identifier(value: &str) -> bool {
     value.len() <= 4096 && !value.trim().is_empty() && !value.contains(char::is_control)
 }
 
-impl fmt::Debug for Account {
+impl<P> fmt::Debug for Account<P> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Account([redacted])")
     }
@@ -90,11 +92,11 @@ pub fn parse_with_overrides(
 fn validate(mut table: Table) -> Result<Services, ConfigError> {
     let mail = table
         .remove("mail")
-        .map(|value| account(value, "allowed_folders"))
+        .map(|value| account(value, "allowed_folders", mail_policy))
         .transpose()?;
     let calendar = table
         .remove("calendar")
-        .map(|value| account(value, "allowed_calendars"))
+        .map(|value| account(value, "allowed_calendars", calendar_policy))
         .transpose()?;
     let draft_creation = match table.remove("draft_creation") {
         Some(Value::Boolean(enabled)) => enabled,
@@ -122,7 +124,11 @@ fn validate(mut table: Table) -> Result<Services, ConfigError> {
     })
 }
 
-fn account(value: Value, allowlist_field: &str) -> Result<Account, ConfigError> {
+fn account<P>(
+    value: Value,
+    allowlist_field: &str,
+    policy: fn(&mut Table) -> Result<P, ConfigError>,
+) -> Result<Account<P>, ConfigError> {
     let Value::Table(mut fields) = value else {
         return Err(InvalidFields);
     };
@@ -134,6 +140,7 @@ fn account(value: Value, allowlist_field: &str) -> Result<Account, ConfigError> 
     }
     let credential = credential(fields.remove("credential").ok_or(InvalidFields)?)?;
     let read_policy = read_policy(fields.remove(allowlist_field))?;
+    let time_policy = policy(&mut fields)?;
     if !fields.is_empty() {
         return Err(InvalidFields);
     }
@@ -141,7 +148,31 @@ fn account(value: Value, allowlist_field: &str) -> Result<Account, ConfigError> 
         username,
         credential,
         read_policy,
+        time_policy,
     })
+}
+
+fn optional_i64(fields: &mut Table, key: &str) -> Result<Option<i64>, ConfigError> {
+    match fields.remove(key) {
+        None => Ok(None),
+        Some(Value::Integer(value)) => Ok(Some(value)),
+        Some(_) => Err(InvalidFields),
+    }
+}
+
+fn mail_policy(fields: &mut Table) -> Result<MailPolicy, ConfigError> {
+    let start = optional_i64(fields, "start_at")?;
+    let end = optional_i64(fields, "end_at")?;
+    let history = optional_i64(fields, "history_seconds")?;
+    MailPolicy::new(start, end, history).ok_or(InvalidFields)
+}
+
+fn calendar_policy(fields: &mut Table) -> Result<CalendarPolicy, ConfigError> {
+    let start = optional_i64(fields, "start_at")?;
+    let end = optional_i64(fields, "end_at")?;
+    let past = optional_i64(fields, "past_seconds")?;
+    let future = optional_i64(fields, "future_seconds")?;
+    CalendarPolicy::new(start, end, past, future).ok_or(InvalidFields)
 }
 
 fn read_policy(value: Option<Value>) -> Result<ReadPolicy, ConfigError> {
@@ -182,6 +213,7 @@ fn minimal_mail_configuration_defaults_to_read_only() {
     let mail = services.mail.unwrap();
     assert_eq!(mail.username, "user");
     assert_eq!(mail.credential.as_str(), "name");
+    assert!(mail.time_policy.allows_receipt(0, 0));
 }
 
 #[test]
