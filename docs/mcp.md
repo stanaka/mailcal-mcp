@@ -425,9 +425,14 @@ Parsing grants no access.
 
 Before use, handlers must validate the untrusted key's protocol fields, account
 and resource binding, freshness and current policy. Check mailbox, UIDVALIDITY
-and UID for messages and calendar and occurrence identity for events. Recheck
-access even for previously issued IDs. Return `resource_unavailable` for stale
-or denied references. Protocol keys and handlers are pending. Run
+and UID for messages and calendar and occurrence identity for events. Use
+`ReadyConfig::resolve_message` or `resolve_occurrence` with current `now` and a
+typed resolver. Resolvers return metadata only, never content. They must verify
+kind, account, generation and identity against the current upstream. The gate
+rejects disabled services before lookup, returns `resource_unavailable` for
+missing, stale or denied metadata, propagates sanitized `ToolError`s and returns
+only the value after access. Metadata types omit `Debug`. Recheck access even
+for previously issued IDs. Protocol keys and handlers are pending. Run
 `cargo test --locked --test ids` to check the envelope.
 
 ## Response limits
@@ -466,12 +471,19 @@ including operation, account with endpoint, resource with generation, effective
 filters including defaults (`{}` for none), and ordering with a unique tie-breaker.
 Use unambiguous encodings within fields and preserve significant distinctions.
 
-Call `position` with current authorization on every request, including page one
-(`None`, offset zero). Recheck enabled tools, resource freshness and policy.
-Apply current access and time limits before counting, skipping or returning
-items. Pass the verified position to `Page::next_offset`. Issue a cursor
-only for `Some(next)`. The final page returns `None`. A truncated page
-advances by the returned count and fails with `limit_exceeded` if it cannot
-advance or would exceed 1,000,000. Enforce tighter work limits separately.
-Changes to data or policy may skip or repeat items across pages. Handlers
-are pending. Run `cargo test --locked --test cursors` for examples.
+For a single folder or calendar, use `folder_position` or `calendar_position`
+on every request, including page one (`None`, offset zero). The resolver must
+verify the exact query's account, resource identity and generation before
+returning the current canonical name. Return `None` for a stale binding.
+Disabled services reject before lookup. Missing, stale or denied resources
+return `resource_unavailable`. Sanitized resolver errors propagate.
+Other queries still require current authorization through `position`.
+Recheck enabled tools and apply per-item access and time checks before
+counting, skipping or returning items. Denied or out-of-window
+items must not affect counts, offsets or lookahead. Pass the verified position
+to `Page::next_offset`. Issue a cursor only for `Some(next)`. The final page
+returns `None`. A truncated page advances by the returned count and fails with
+`limit_exceeded` if it cannot advance or would exceed 1,000,000. Enforce tighter
+work limits separately. Changes to data or policy may skip or repeat items
+across pages. Protocol integration is pending. Run
+`cargo test --locked --test cursors` for examples.
