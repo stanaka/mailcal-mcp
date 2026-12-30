@@ -1,4 +1,5 @@
 pub mod config;
+pub mod policy;
 
 use std::{env, process::ExitCode};
 
