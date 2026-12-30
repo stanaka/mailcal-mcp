@@ -1,7 +1,63 @@
 #[path = "../src/mcp/mod.rs"]
 mod mcp;
 
+use mcp::error::ToolError;
 use mcp::registry::{Access, Capabilities, Tool};
+
+fn check_contracts(caps: Capabilities, name: &str, enabled: bool) {
+    use ToolError::{InvalidArguments, ToolUnavailable};
+
+    for schema in [caps.input_schema(name), caps.output_schema(name)] {
+        assert_eq!(
+            schema.map(|value| value.is_some()),
+            if enabled {
+                Ok(true)
+            } else {
+                Err(ToolUnavailable)
+            },
+            "{caps:?} {name:?}"
+        );
+    }
+
+    // Malformed input distinguishes the matching decoder from those that must skip it.
+    let mut matching = 0;
+    macro_rules! check {
+        ($decoder:ident, $pattern:pat) => {{
+            let expected = if !enabled {
+                Err(ToolUnavailable)
+            } else if matches!(name, $pattern) {
+                matching += 1;
+                Err(InvalidArguments)
+            } else {
+                Ok(false)
+            };
+            let result = caps.$decoder(name, b"not json").map(|args| args.is_some());
+            assert_eq!(
+                result,
+                expected,
+                "{} {caps:?} {name:?}",
+                stringify!($decoder)
+            );
+        }};
+    }
+    check!(
+        decode_list,
+        "mail_list_folders" | "mail_list_identities" | "calendar_list"
+    );
+    check!(decode_mail_get, "mail_get");
+    check!(decode_mail_search, "mail_search");
+    check!(decode_mail_create_draft, "mail_create_draft");
+    check!(decode_mail_create_reply_draft, "mail_create_reply_draft");
+    check!(
+        decode_mail_create_forward_draft,
+        "mail_create_forward_draft"
+    );
+    check!(decode_calendar_get_event, "calendar_get_event");
+    check!(decode_calendar_search_events, "calendar_search_events");
+    check!(decode_calendar_free_busy, "calendar_free_busy");
+    check!(decode_calendar_find_slots, "calendar_find_slots");
+    assert_eq!(matching, usize::from(enabled), "{caps:?} {name:?}");
+}
 
 #[test]
 fn listing_and_lookup_agree_for_every_capability_combination() {
@@ -45,6 +101,7 @@ fn check_registry(caps: Capabilities) {
         if enabled {
             expected.push(tool);
         }
+        check_contracts(caps, name, enabled);
     }
     assert_eq!(caps.list().collect::<Vec<_>>(), expected, "{caps:?}");
 
@@ -63,6 +120,7 @@ fn check_registry(caps: Capabilities) {
         "caldav_request",
     ] {
         assert_eq!(caps.lookup(name), None, "{caps:?} {name:?}");
+        check_contracts(caps, name, false);
     }
 }
 
@@ -74,7 +132,7 @@ fn default_denies_all_tools() {
 #[path = "common/redaction.rs"]
 mod redaction;
 
-use mcp::error::{RetryGuidance, ToolError};
+use mcp::error::RetryGuidance;
 use std::{error::Error, io};
 
 #[test]
