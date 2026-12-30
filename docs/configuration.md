@@ -12,11 +12,18 @@ http_bearer_credential = "http-token"
 username = "reader@example.invalid"
 credential = "mail-password"
 allowed_folders = ["INBOX", "Archive/2025"]
+start_at = 0
+end_at = 1893456000
+history_seconds = 604800
 
 [calendar]
 username = "reader@example.invalid"
 credential = "calendar-password"
 allowed_calendars = ["work"]
+start_at = 0
+end_at = 1893456000
+past_seconds = 86400
+future_seconds = 2592000
 ```
 
 Include one or both service tables. Each enables one account and requires
@@ -52,6 +59,29 @@ allowlist entries. Runtime enforcement remains pending. IMAP and CalDAV
 clients and MCP handlers must derive canonical identifiers, call `allows`
 before discovery, listing, search, reads, pages, replies, forwards, counts and
 aggregated results, and recheck changed allowlists on each request.
+
+## Time policies
+
+Optional signed 64-bit TOML integers set readable time windows in Unix seconds.
+`mail` accepts `start_at`, `end_at` and `history_seconds`. The `calendar` table accepts
+`start_at`, `end_at`, `past_seconds` and `future_seconds`. Use only the listed
+keys on each service table. Strings, floats, booleans, arrays, wrong-service
+keys, reversed or equal absolute bounds and negative durations fail with
+`InvalidFields`. Zero, negative epoch bounds and zero durations are valid.
+
+Absolute bounds form `[start_at, end_at)` for mail receipts and bound calendar
+occurrences to `start_at <= start` and `end <= end_at`. Mail additionally
+requires the rolling window `[now - history_seconds, now]`. Calendar requires
+`now - past_seconds <= start` and `end <= now + future_seconds`. Omitted fields
+allow all times for that dimension. Zero `history_seconds` admits only receipts
+at `now`. Setting both calendar durations to zero denies all occurrences.
+Mail and calendar policies are independent.
+
+The parser uses `policy::MailPolicy::new` and `policy::CalendarPolicy::new` to
+validate each service policy and attaches it as `Account::time_policy`. Startup
+retains the typed value unchanged as `ReadyAccount::time_policy`. Runtime
+enforcement against upstream events remains pending. Time policy fields have
+no environment overrides. Set them in TOML.
 
 The `toml` crate handles syntax, duplicate keys and nesting limits. Only
 `std`, `parse` and `serde` are enabled to decode a table for separate schema
@@ -119,6 +149,6 @@ call. Only enabled accounts and a configured HTTP bearer require files. Any
 failure returns a sanitized error without a partial configuration.
 
 The returned `ReadyConfig` holds the resolved credentials and each account's
-unchanged redacted `ReadPolicy` in memory. Preparation opens no network
-connections. Run `cargo test --locked --test startup` to check
+unchanged redacted `ReadPolicy` and typed `time_policy` in memory. Preparation
+opens no network connections. Run `cargo test --locked --test startup` to check
 resolution, failure handling and redaction with synthetic files.

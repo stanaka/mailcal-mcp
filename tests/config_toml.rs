@@ -1,5 +1,7 @@
 #[path = "../src/config/mod.rs"]
 pub mod config;
+#[path = "../src/policy.rs"]
+pub mod policy;
 #[path = "common/redaction.rs"]
 mod redaction;
 
@@ -84,4 +86,67 @@ fn bounds_username_document_and_nesting() {
     parse(&input).unwrap();
     assert_eq!(rejected(&(input + " ")), ConfigError::TooLarge);
     rejected(&format!("{}key=1", "nested.".repeat(1000)));
+}
+
+#[test]
+fn time_policies_intersect_absolute_rolling_and_service_specific_bounds() {
+    let services = parse(
+        "mail = { username = 'u', credential = 'c', start_at = -10, end_at = 15, history_seconds = 5 }
+         calendar = { username = 'u', credential = 'c', start_at = -10, end_at = 20, past_seconds = 5, future_seconds = 6 }",
+    )
+    .unwrap();
+    let mail = services.mail.unwrap().time_policy;
+    assert!(mail.allows_receipt(10, 5) && mail.allows_receipt(10, 10));
+    assert!(!mail.allows_receipt(10, 4) && !mail.allows_receipt(10, 11));
+    assert!(!mail.allows_receipt(10, 15));
+    let calendar = services.calendar.unwrap().time_policy;
+    assert!(calendar.allows_occurrence(10, 5, 16));
+    assert!(!calendar.allows_occurrence(10, 4, 15));
+    assert!(!calendar.allows_occurrence(10, 5, 17));
+    assert!(!calendar.allows_occurrence(10, 5, 5));
+
+    let omitted = parse("mail = { username = 'u', credential = 'c' }").unwrap();
+    let mail = omitted.mail.unwrap().time_policy;
+    assert!(mail.allows_receipt(0, -100) && mail.allows_receipt(0, 100));
+    let defaults = parse("calendar = { username = 'u', credential = 'c' }").unwrap();
+    let calendar = defaults.calendar.unwrap().time_policy;
+    assert!(calendar.allows_occurrence(0, -100000, 100000));
+}
+
+#[test]
+fn accepts_zero_durations_zero_and_negative_epoch_bounds() {
+    let services = parse(
+        "mail = { username = 'u', credential = 'c', start_at = 0, end_at = 10 }
+         calendar = { username = 'u', credential = 'c', start_at = -10, end_at = 0 }",
+    )
+    .unwrap();
+    let mail = services.mail.unwrap().time_policy;
+    assert!(mail.allows_receipt(100, 0) && !mail.allows_receipt(100, 10));
+    let calendar = services.calendar.unwrap().time_policy;
+    assert!(calendar.allows_occurrence(100, -5, -1));
+    assert!(!calendar.allows_occurrence(100, -5, 1));
+    parse("mail={username='u',credential='c',history_seconds=0}").unwrap();
+    parse("calendar={username='u',credential='c',past_seconds=0,future_seconds=0}").unwrap();
+}
+
+#[test]
+fn rejects_malformed_negative_and_cross_service_time_policies() {
+    for input in [
+        "mail={username='u',credential='c',start_at='0'}",
+        "mail={username='u',credential='c',end_at=1.5}",
+        "mail={username='u',credential='c',history_seconds=true}",
+        "mail={username='u',credential='c',start_at=10,end_at=10}",
+        "mail={username='u',credential='c',start_at=11,end_at=10}",
+        "mail={username='u',credential='c',history_seconds=-1}",
+        "mail={username='u',credential='c',past_seconds=1}",
+        "mail={username='u',credential='c',future_seconds=1}",
+        "calendar={username='u',credential='c',start_at=[]}",
+        "calendar={username='u',credential='c',past_seconds='1'}",
+        "calendar={username='u',credential='c',future_seconds=-1}",
+        "calendar={username='u',credential='c',start_at=0,end_at=-1}",
+        "calendar={username='u',credential='c',start_at=0,end_at=0}",
+        "calendar={username='u',credential='c',history_seconds=1}",
+    ] {
+        assert_eq!(rejected(input), ConfigError::InvalidFields);
+    }
 }

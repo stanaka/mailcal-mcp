@@ -3,6 +3,8 @@ mod config;
 #[allow(dead_code)]
 #[path = "common/environment.rs"]
 mod environment;
+#[path = "../src/policy.rs"]
+pub mod policy;
 #[path = "common/redaction.rs"]
 mod redaction;
 
@@ -121,5 +123,47 @@ fn any_required_file_can_block_startup() {
         fs::remove_file(&file).unwrap();
         symlink(&outside, &file).unwrap();
         check(Unavailable);
+    }
+}
+
+#[test]
+fn retains_time_policies_after_overrides_and_redacts_debug() {
+    let (_env, root) = fixture();
+    fs::write(root.join("shared"), BODY).unwrap();
+    let input = "mail = { username = 'old', credential = 'missing', start_at = 0, end_at = 10, history_seconds = 5 }
+         calendar = { username = 'old', credential = 'missing', start_at = -10, end_at = 10, past_seconds = 5, future_seconds = 5 }";
+    let entries = [
+        ("MAILCAL_MAIL_USERNAME", ACCOUNT),
+        ("MAILCAL_MAIL_CREDENTIAL", "shared"),
+        ("MAILCAL_CALENDAR_USERNAME", ADDRESS),
+        ("MAILCAL_CALENDAR_CREDENTIAL", "shared"),
+    ];
+    let ready = prepare(input, &entries, Some(&root), None).unwrap();
+    check_diagnostics(format!("{ready:#?}").as_bytes()).unwrap();
+    assert_eq!(
+        format!("{:?}", ready.mail.as_ref().unwrap()),
+        "ReadyAccount([redacted])"
+    );
+    let mail = ready.mail.unwrap();
+    assert!(mail.time_policy.allows_receipt(5, 0));
+    assert!(!mail.time_policy.allows_receipt(5, 10));
+    let calendar = ready.calendar.unwrap();
+    assert!(calendar.time_policy.allows_occurrence(0, -5, 5));
+    assert!(!calendar.time_policy.allows_occurrence(0, -6, 5));
+    assert!(!calendar.time_policy.allows_occurrence(0, -5, 6));
+    assert!(Arc::ptr_eq(&mail.credential, &calendar.credential));
+}
+
+#[test]
+fn invalid_time_policy_fails_before_file_access() {
+    let (_env, root) = fixture();
+    for input in [
+        "mail = { username = 'u', credential = 'missing', history_seconds = -1 }",
+        "calendar = { username = 'u', credential = 'missing', start_at = 10, end_at = 10 }",
+    ] {
+        rejected(
+            prepare(input, &[], Some(&root), None),
+            StartupError::Config(ConfigError::InvalidFields),
+        );
     }
 }

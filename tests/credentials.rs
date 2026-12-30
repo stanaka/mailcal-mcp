@@ -3,6 +3,8 @@ mod config;
 #[allow(dead_code)]
 #[path = "common/environment.rs"]
 mod environment;
+#[path = "../src/policy.rs"]
+pub mod policy;
 #[path = "common/redaction.rs"]
 mod redaction;
 

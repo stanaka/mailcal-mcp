@@ -1,5 +1,7 @@
 #[path = "../src/config/mod.rs"]
 pub mod config;
+#[path = "../src/policy.rs"]
+pub mod policy;
 #[path = "common/redaction.rs"]
 mod redaction;
 
@@ -88,4 +90,24 @@ fn rejects_duplicates_unknown_names_secrets_and_invalid_accounts() {
         &format!("password='{BEARER_TOKEN}'\n{CAL}"),
         &[(DRAFTS, "false")],
     );
+}
+
+#[test]
+fn time_policy_fields_have_no_overrides_and_survive_account_overrides() {
+    for key in [
+        "MAILCAL_MAIL_START_AT",
+        "MAILCAL_MAIL_HISTORY_SECONDS",
+        "MAILCAL_CALENDAR_PAST_SECONDS",
+    ] {
+        assert_eq!(rejected(CAL, &[(key, "1")]), ConfigError::InvalidOverride);
+    }
+    let services = parse(
+        "mail = { username = 'old', credential = 'c', start_at = 0, end_at = 10 }",
+        &[(MAIL_USER, ACCOUNT)],
+    )
+    .unwrap();
+    let mail = services.mail.unwrap();
+    assert_eq!(mail.username, ACCOUNT);
+    assert!(mail.time_policy.allows_receipt(1, 0));
+    assert!(!mail.time_policy.allows_receipt(1, 10));
 }
