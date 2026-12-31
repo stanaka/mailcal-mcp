@@ -6,6 +6,7 @@ mod script;
 use listener::LoopbackListener;
 use script::{run, DeadlineStream, ScriptError, Step::Expect, Step::Send, MAX_BYTES, MAX_STEPS};
 use std::io::{self, Cursor, Read, Write};
+use std::net::SocketAddr;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -15,6 +16,7 @@ const MESSAGE: &[u8] = b"Subject: synthetic\r\n\r\nbody\r\n";
 const SYNTHETIC_LIST_LIMIT: usize = 8192;
 const LIST_REQUEST: &[u8] = b"a1 LIST \"\" \"*\"\r\n";
 const UNTERMINATED_LIST: &[u8] = b"* LIST () \"/\" \"unterminated\r\n";
+const CALDAV_AUTH: &str = "Fixture synthetic-caldav-marker";
 
 fn disconnect_after_append(listener: &LoopbackListener) -> Result<(), ScriptError> {
     let mut peer = DeadlineStream::accept(listener, WAIT)?;
@@ -196,6 +198,103 @@ fn imap_list_malformed_and_oversized_replies_smoke() -> io::Result<()> {
     exchange_list_reply(UNTERMINATED_LIST)?;
     let oversized = oversized_list_reply();
     exchange_list_reply(&oversized)
+}
+
+fn caldav_discovery_request(addr: SocketAddr) -> Vec<u8> {
+    format!(
+        "PROPFIND /.well-known/caldav HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {CALDAV_AUTH}\r\nContent-Length: 0\r\n\r\n"
+    )
+    .into_bytes()
+}
+
+fn caldav_dav_request(addr: SocketAddr, forward_authorization: bool) -> Vec<u8> {
+    let authorization = if forward_authorization {
+        format!("Authorization: {CALDAV_AUTH}\r\n")
+    } else {
+        String::new()
+    };
+    format!("PROPFIND /dav/ HTTP/1.1\r\nHost: {addr}\r\n{authorization}Content-Length: 0\r\n\r\n")
+        .into_bytes()
+}
+
+fn caldav_redirect_response(location: SocketAddr) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{location}/dav/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )
+    .into_bytes()
+}
+
+fn received_marker(stream: impl Read, addr: SocketAddr) -> Result<bool, ScriptError> {
+    let head = format!("PROPFIND /dav/ HTTP/1.1\r\nHost: {addr}\r\n");
+    let plain = b"Content-Length: 0\r\n\r\n";
+    let marked = b"Authorization: Fixture synthetic-caldav-marker\r\nContent-Length: 0\r\n\r\n";
+    // Read one byte beyond the longest allowed form to reject trailing data.
+    let mut bytes = Vec::new();
+    stream
+        .take((head.len() + marked.len() + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    match bytes.strip_prefix(head.as_bytes()) {
+        Some(rest) if rest == plain => Ok(false),
+        Some(rest) if rest == marked => Ok(true),
+        _ => Err(ScriptError::Mismatch),
+    }
+}
+
+fn caldav_redirect_fixture(forward_authorization: bool) -> io::Result<()> {
+    let listeners = [LoopbackListener::bind()?, LoopbackListener::bind()?];
+    let first_addr = listeners[0].ready_addr();
+    let second_addr = listeners[1].ready_addr();
+    assert_ne!(first_addr, second_addr);
+    let discovery = caldav_discovery_request(first_addr);
+    let redirect = caldav_redirect_response(second_addr);
+    let follow_up = caldav_dav_request(second_addr, forward_authorization);
+    thread::scope(|scope| {
+        let first = scope.spawn(|| -> Result<(), ScriptError> {
+            let mut peer = DeadlineStream::accept(&listeners[0], WAIT)?;
+            run(&mut peer, &[Expect(&discovery), Send(&redirect)])
+        });
+        let second = scope.spawn(|| -> Result<bool, ScriptError> {
+            let peer = DeadlineStream::accept(&listeners[1], WAIT)?;
+            received_marker(peer, second_addr)
+        });
+        let mut client = DeadlineStream::connect(&listeners[0], WAIT)?;
+        run(&mut client, &[Send(&discovery), Expect(&redirect)]).unwrap();
+        let mut redirected = DeadlineStream::connect(&listeners[1], WAIT)?;
+        run(&mut redirected, &[Send(&follow_up)]).unwrap();
+        drop(redirected);
+        first.join().unwrap().unwrap();
+        assert_eq!(second.join().unwrap().unwrap(), forward_authorization);
+        Ok(())
+    })
+}
+
+#[test]
+fn caldav_rejects_trailing_bytes_and_incomplete_requests() -> io::Result<()> {
+    let addr = LoopbackListener::bind()?.ready_addr();
+    for marked in [false, true] {
+        let mut request = caldav_dav_request(addr, marked);
+        let incomplete = &request[..request.len() - 1];
+        assert_eq!(
+            received_marker(incomplete, addr),
+            Err(ScriptError::Mismatch)
+        );
+        request.push(b'x');
+        assert_eq!(
+            received_marker(request.as_slice(), addr),
+            Err(ScriptError::Mismatch)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn caldav_redirect_without_fixture_authorization() -> io::Result<()> {
+    caldav_redirect_fixture(false)
+}
+
+#[test]
+fn caldav_redirect_forwarded_marker_is_detected() -> io::Result<()> {
+    caldav_redirect_fixture(true)
 }
 
 #[test]

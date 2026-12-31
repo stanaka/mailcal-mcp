@@ -87,3 +87,17 @@ For TLS, run the handshake over a `DeadlineStream` so one budget covers
 handshake and script, then pass the TLS stream to the same `run` API with
 synthetic certificates and loopback-only trust roots. No TLS dependency belongs
 in this base.
+
+## CalDAV redirect smoke fixture
+
+`caldav_redirect_fixture` in `tests/script.rs` binds two loopback origins on
+different ports. The first checks a `PROPFIND /.well-known/caldav` request
+with a synthetic authorization marker and returns a 307 redirect to the
+second origin. The client checks the absolute `Location` and explicitly
+sends `PROPFIND /dav/`, then closes so the peer can check for trailing bytes.
+
+The second peer independently matches two exact request forms and reports
+only whether it saw the marker. A positive control deliberately forwards
+the marker. The other case omits it. To add a form, update the bounded
+reader and its malformed-input cases alongside the client request builder.
+Use only synthetic data. Production redirect policy belongs in client tests.
