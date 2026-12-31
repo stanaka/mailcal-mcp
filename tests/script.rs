@@ -11,6 +11,47 @@ use std::time::{Duration, Instant};
 
 const WAIT: Duration = Duration::from_secs(3);
 
+const MESSAGE: &[u8] = b"Subject: synthetic\r\n\r\nbody\r\n";
+
+fn disconnect_after_append(listener: &LoopbackListener) -> Result<(), ScriptError> {
+    let mut peer = DeadlineStream::accept(listener, WAIT)?;
+    let command = format!("a2 APPEND Drafts {{{}}}\r\n", MESSAGE.len());
+    run(
+        &mut peer,
+        &[
+            Send(b"* PREAUTH ready\r\n"),
+            Expect(command.as_bytes()),
+            Send(b"+ continue\r\n"),
+            Expect(MESSAGE),
+            Expect(b"\r\n"),
+        ],
+    )
+    // Drop the stream without confirming whether the draft was stored.
+}
+
+#[test]
+fn append_loses_connection_before_tagged_result() -> io::Result<()> {
+    let listener = LoopbackListener::bind()?;
+    thread::scope(|scope| {
+        let peer = scope.spawn(|| disconnect_after_append(&listener));
+        let mut client = DeadlineStream::connect(&listener, WAIT)?;
+        run(
+            &mut client,
+            &[
+                Expect(b"* PREAUTH ready\r\n"),
+                Send(b"a2 APPEND Drafts {28}\r\n"),
+                Expect(b"+ continue\r\n"),
+                Send(MESSAGE),
+                Send(b"\r\n"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(client.read(&mut [0])?, 0);
+        peer.join().unwrap().unwrap();
+        Ok(())
+    })
+}
+
 #[test]
 fn synthetic_imap_exchange_runs_over_concurrent_peers() -> io::Result<()> {
     let listeners = [LoopbackListener::bind()?, LoopbackListener::bind()?];
