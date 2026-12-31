@@ -73,6 +73,16 @@ script mismatch cannot masquerade as the intended disconnect. To model a
 confirmed append, add a tagged OK after the terminator and expect it on the
 client before EOF. Retry policy belongs in production client tests.
 
+For IMAP LIST, use `exchange_list_reply` in `tests/script.rs`. The peer
+sends PREAUTH, checks the tagged LIST request, sends one untagged response
+and closes before tagged completion. The smoke test checks the exact bytes
+and EOF for an unterminated quoted mailbox and a well-formed long LIST line.
+The long line exceeds a synthetic 8192-byte threshold while the entire script
+fits within `MAX_BYTES`. Production clients define their own limits.
+
+To exercise another response, pass its synthetic wire bytes to
+`exchange_list_reply`. Keep assertions free of message content.
+
 For TLS, run the handshake over a `DeadlineStream` so one budget covers
 handshake and script, then pass the TLS stream to the same `run` API with
 synthetic certificates and loopback-only trust roots. No TLS dependency belongs
