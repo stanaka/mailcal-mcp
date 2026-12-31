@@ -200,6 +200,135 @@ fn imap_list_malformed_and_oversized_replies_smoke() -> io::Result<()> {
     exchange_list_reply(&oversized)
 }
 
+fn next_byte(stream: &mut impl Read) -> Result<Option<u8>, ScriptError> {
+    let mut byte = [0];
+    loop {
+        match stream.read(&mut byte) {
+            Ok(0) => return Ok(None),
+            Ok(_) => return Ok(Some(byte[0])),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+fn read_command(stream: &mut impl Read, expected: &[u8]) -> Result<bool, ScriptError> {
+    for (offset, &want) in expected.iter().enumerate() {
+        match next_byte(stream)? {
+            None if offset == 0 => return Ok(false),
+            None => return Err(ScriptError::Eof),
+            Some(got) if got != want => return Err(ScriptError::Mismatch),
+            Some(_) => {}
+        }
+    }
+    Ok(true)
+}
+
+fn noop_peer<S: Read + Write>(stream: &mut S) -> Result<usize, ScriptError> {
+    run(stream, &[Send(b"* PREAUTH ready\r\n")])?;
+    if !read_command(stream, b"a1 NOOP\r\n")? {
+        return Err(ScriptError::Eof);
+    }
+    run(stream, &[Send(b"a1 NO try again\r\n")])?;
+    if !read_command(stream, b"a2 NOOP\r\n")? {
+        return Ok(0);
+    }
+    run(stream, &[Send(b"a2 OK done\r\n")])?;
+    if next_byte(stream)?.is_some() {
+        return Err(ScriptError::Mismatch);
+    }
+    Ok(1)
+}
+
+fn noop_smoke(steps: &[script::Step], expected: Result<usize, ScriptError>) -> io::Result<()> {
+    let listener = LoopbackListener::bind()?;
+    thread::scope(|scope| {
+        let peer = scope.spawn(|| {
+            let mut stream = DeadlineStream::accept(&listener, WAIT)?;
+            noop_peer(&mut stream)
+        });
+        let mut client = DeadlineStream::connect(&listener, WAIT)?;
+        let result = run(&mut client, steps);
+        drop(client);
+        assert_eq!((result, peer.join().unwrap()), (Ok(()), expected));
+        Ok(())
+    })
+}
+
+struct MemoryPeer(Cursor<Vec<u8>>);
+
+impl Read for MemoryPeer {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl Write for MemoryPeer {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn imap_noop_zero_and_one_retry_smoke() -> io::Result<()> {
+    let steps = [
+        Expect(b"* PREAUTH ready\r\n"),
+        Send(b"a1 NOOP\r\n"),
+        Expect(b"a1 NO try again\r\n"),
+        Send(b"a2 NOOP\r\n"),
+        Expect(b"a2 OK done\r\n"),
+    ];
+    noop_smoke(&steps[..3], Ok(0))?;
+    noop_smoke(&steps, Ok(1))
+}
+
+#[test]
+fn noop_rejects_short_command_before_client_closes() -> io::Result<()> {
+    let listener = LoopbackListener::bind()?;
+    thread::scope(|scope| {
+        let peer = scope.spawn(|| {
+            let mut stream = DeadlineStream::accept(&listener, WAIT)?;
+            noop_peer(&mut stream)
+        });
+        let mut client = DeadlineStream::connect(&listener, WAIT)?;
+        run(
+            &mut client,
+            &[Expect(b"* PREAUTH ready\r\n"), Send(b"a1 ID\r\n")],
+        )
+        .unwrap();
+        // Keep the socket open until the peer rejects the first differing byte.
+        let result = peer.join().unwrap();
+        drop(client);
+        assert_eq!(result, Err(ScriptError::Mismatch));
+        Ok(())
+    })
+}
+
+#[test]
+fn imap_noop_peer_rejects_malformed_wire() {
+    let call = |input: &[u8]| {
+        let mut peer = MemoryPeer(Cursor::new(input.to_vec()));
+        noop_peer(&mut peer)
+    };
+    assert_eq!(call(b""), Err(ScriptError::Eof));
+    assert_eq!(call(b"a1 NOO"), Err(ScriptError::Eof));
+    assert_eq!(call(b"a1 NOOP\r\na2 NO"), Err(ScriptError::Eof));
+    assert_eq!(call(b"1 NOOP\r\n"), Err(ScriptError::Mismatch));
+    assert_eq!(call(b"a1 ID\r\n"), Err(ScriptError::Mismatch));
+    assert_eq!(call(b"a1 NOOP\n"), Err(ScriptError::Mismatch));
+    assert_eq!(call(b"a1 NOOP\r\na2 ID\r\n"), Err(ScriptError::Mismatch));
+    assert_eq!(call(b"b1 NOOP\r\n"), Err(ScriptError::Mismatch));
+    assert_eq!(call(b"a1 STAT\r\n"), Err(ScriptError::Mismatch));
+    assert_eq!(call(b"a1 NOOP\r\na3 NOOP\r\n"), Err(ScriptError::Mismatch));
+    assert_eq!(call(b"a1 NOOP\r\na2 NOOP\r\nx"), Err(ScriptError::Mismatch));
+    assert_eq!(call(b"a1 NOOP\r\n"), Ok(0));
+    assert_eq!(call(b"a1 NOOP\r\na2 NOOP\r\n"), Ok(1));
+}
+
 fn caldav_discovery_request(addr: SocketAddr) -> Vec<u8> {
     format!(
         "PROPFIND /.well-known/caldav HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {CALDAV_AUTH}\r\nContent-Length: 0\r\n\r\n"
