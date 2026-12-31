@@ -2,6 +2,8 @@
 mod listener;
 #[path = "common/script.rs"]
 mod script;
+#[path = "common/tls.rs"]
+mod tls;
 
 use listener::LoopbackListener;
 use script::{run, DeadlineStream, ScriptError, Step::Expect, Step::Send, MAX_BYTES, MAX_STEPS};
@@ -17,6 +19,8 @@ const SYNTHETIC_LIST_LIMIT: usize = 8192;
 const LIST_REQUEST: &[u8] = b"a1 LIST \"\" \"*\"\r\n";
 const UNTERMINATED_LIST: &[u8] = b"* LIST () \"/\" \"unterminated\r\n";
 const CALDAV_AUTH: &str = "Fixture synthetic-caldav-marker";
+const TLS_GREETING: &[u8] = b"* OK ready\r\n";
+const TLS_COMMAND: &[u8] = b"a1 NOOP\r\n";
 
 fn disconnect_after_append(listener: &LoopbackListener) -> Result<(), ScriptError> {
     let mut peer = DeadlineStream::accept(listener, WAIT)?;
@@ -546,6 +550,88 @@ fn caldav_principal_response_rejects_malformed_and_oversized_inputs() {
     let mut over_limit = valid;
     over_limit.resize(4097, b'x');
     assert_eq!(check(&over_limit), Err(ScriptError::Limit));
+}
+
+#[test]
+fn tls_scripted_loopback_exchange_succeeds() -> io::Result<()> {
+    let listener = LoopbackListener::bind()?;
+    let identity = tls::Identity::localhost()?;
+    let server_config = identity.server_config()?;
+    let client_config = tls::client_config(identity.cert())?;
+    thread::scope(|scope| {
+        let peer = scope.spawn(|| -> io::Result<()> {
+            let mut stream = tls::accept(&listener, server_config, WAIT)?;
+            run(&mut stream, &[Send(TLS_GREETING), Expect(TLS_COMMAND)])
+                .map_err(io::Error::other)?;
+            stream.flush()
+        });
+        let mut client = tls::connect(&listener, client_config, "localhost", WAIT)?;
+        run(&mut client, &[Expect(TLS_GREETING), Send(TLS_COMMAND)]).map_err(io::Error::other)?;
+        client.flush()?;
+        let peer = peer.join().expect("TLS peer panicked");
+        drop(client);
+        peer
+    })
+}
+
+fn tls_client_failure(
+    server: &tls::Identity,
+    trusted: &tls::Identity,
+    name: &str,
+) -> io::Result<io::Error> {
+    let listener = LoopbackListener::bind()?;
+    let server_config = server.server_config()?;
+    let client_config = tls::client_config(trusted.cert())?;
+    thread::scope(|scope| {
+        let peer = scope.spawn(|| tls::accept(&listener, server_config, WAIT));
+        let result = tls::connect(&listener, client_config, name, WAIT);
+        let _server = peer.join().expect("TLS peer panicked");
+        match result {
+            Ok(_) => Err(io::Error::other("TLS handshake unexpectedly succeeded")),
+            Err(error) => Ok(error),
+        }
+    })
+}
+
+fn assert_invalid_certificate(
+    error: &io::Error,
+    expected: impl FnOnce(&rustls::CertificateError) -> bool,
+) {
+    let Some(rustls::Error::InvalidCertificate(cause)) = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+    else {
+        panic!("expected rustls InvalidCertificate");
+    };
+    assert!(expected(cause), "unexpected certificate failure");
+}
+
+#[test]
+fn tls_handshake_rejects_wrong_hostname() -> io::Result<()> {
+    let identity = tls::Identity::localhost()?;
+    let error = tls_client_failure(&identity, &identity, "wrong.invalid")?;
+    assert_invalid_certificate(&error, |cause| {
+        matches!(
+            cause,
+            rustls::CertificateError::NotValidForNameContext { expected, .. }
+                if expected.to_str() == "wrong.invalid"
+        )
+    });
+    Ok(())
+}
+
+#[test]
+fn tls_handshake_rejects_unrelated_trusted_certificate() -> io::Result<()> {
+    let server = tls::Identity::localhost()?;
+    let unrelated = tls::Identity::localhost()?;
+    let error = tls_client_failure(&server, &unrelated, "localhost")?;
+    assert_invalid_certificate(&error, |cause| {
+        matches!(
+            cause,
+            rustls::CertificateError::UnknownIssuer | rustls::CertificateError::BadSignature
+        )
+    });
+    Ok(())
 }
 
 #[test]
