@@ -65,6 +65,14 @@ The runner handles one synchronous stream with in-memory expectations.
 It leaves extra bytes unread. Run `cargo test --locked --test script`. Use synthetic data,
 scoped threads, client timeouts, and joined peers.
 
+For an ambiguous IMAP APPEND, see `disconnect_after_append` in
+`tests/script.rs`. The peer starts preauthenticated, prompts for the literal,
+checks the synthetic message and its separate command terminator, then closes
+before the tagged result. The client checks for EOF and joins the peer so a
+script mismatch cannot masquerade as the intended disconnect. To model a
+confirmed append, add a tagged OK after the terminator and expect it on the
+client before EOF. Retry policy belongs in production client tests.
+
 For TLS, run the handshake over a `DeadlineStream` so one budget covers
 handshake and script, then pass the TLS stream to the same `run` API with
 synthetic certificates and loopback-only trust roots. No TLS dependency belongs
