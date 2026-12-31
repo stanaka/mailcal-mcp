@@ -426,6 +426,128 @@ fn caldav_redirect_forwarded_marker_is_detected() -> io::Result<()> {
     caldav_redirect_fixture(true)
 }
 
+const CALDAV_PRINCIPAL: &str = "/principals/fixture/";
+
+fn caldav_principal_request(addr: SocketAddr, depth: u8) -> Vec<u8> {
+    let body = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
+<D:propfind xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\">\
+<D:prop><C:calendar-home-set/></D:prop></D:propfind>";
+    format!(
+        "PROPFIND {CALDAV_PRINCIPAL} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {CALDAV_AUTH}\r\nDepth: {depth}\r\nContent-Type: application/xml; charset=utf-8\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+fn expected_caldav_principal_request(addr: SocketAddr) -> Vec<u8> {
+    let body = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
+<D:propfind xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\">\
+<D:prop><C:calendar-home-set/></D:prop></D:propfind>";
+    format!(
+        "PROPFIND /principals/fixture/ HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Fixture synthetic-caldav-marker\r\nDepth: 0\r\nContent-Type: application/xml; charset=utf-8\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+fn caldav_principal_response() -> Vec<u8> {
+    let body = "<D:multistatus xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\">\
+<D:response><D:href>/principals/fixture/</D:href><D:propstat><D:prop>\
+<C:calendar-home-set><D:href>/calendars/fixture/</D:href></C:calendar-home-set>\
+</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>";
+    format!(
+        "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+fn check_caldav_principal_response(stream: &mut impl Read) -> Result<(), ScriptError> {
+    const LIMIT: usize = 4096;
+    let body = "<D:multistatus xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\">\
+<D:response><D:href>/principals/fixture/</D:href><D:propstat><D:prop>\
+<C:calendar-home-set><D:href>/calendars/fixture/</D:href></C:calendar-home-set>\
+</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>";
+    let head = format!(
+        "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let mut bytes = Vec::new();
+    stream.take(LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > LIMIT {
+        return Err(ScriptError::Limit);
+    }
+    if bytes.strip_prefix(head.as_bytes()) != Some(body.as_bytes()) {
+        return Err(ScriptError::Mismatch);
+    }
+    Ok(())
+}
+
+type EndpointResults = (Result<(), ScriptError>, Result<(), ScriptError>);
+
+fn caldav_principal_discovery_fixture(depth: u8) -> Result<EndpointResults, ScriptError> {
+    let listener = LoopbackListener::bind()?;
+    let addr = listener.ready_addr();
+    let request = caldav_principal_request(addr, depth);
+    let expected = expected_caldav_principal_request(addr);
+    let response = caldav_principal_response();
+    thread::scope(|scope| {
+        let peer = scope.spawn(|| -> Result<(), ScriptError> {
+            let mut stream = DeadlineStream::accept(&listener, WAIT)?;
+            run(&mut stream, &[Expect(&expected), Send(&response)])
+        });
+        let client = (|| -> Result<(), ScriptError> {
+            let mut stream = DeadlineStream::connect(&listener, WAIT)?;
+            run(&mut stream, &[Send(&request)])?;
+            check_caldav_principal_response(&mut stream)
+        })();
+        let peer = peer.join().expect("CalDAV principal peer panicked");
+        Ok((client, peer))
+    })
+}
+
+#[test]
+fn caldav_principal_discovery_success_smoke() -> Result<(), ScriptError> {
+    assert_eq!(caldav_principal_discovery_fixture(0)?, (Ok(()), Ok(())));
+    Ok(())
+}
+
+#[test]
+fn caldav_principal_discovery_rejects_wrong_depth() -> Result<(), ScriptError> {
+    assert_eq!(
+        caldav_principal_discovery_fixture(1)?,
+        (Err(ScriptError::Mismatch), Err(ScriptError::Mismatch))
+    );
+    Ok(())
+}
+
+#[test]
+fn caldav_principal_response_rejects_malformed_and_oversized_inputs() {
+    let valid = caldav_principal_response();
+    let check = |bytes: &[u8]| check_caldav_principal_response(&mut Cursor::new(bytes));
+    let response = std::str::from_utf8(&valid).unwrap();
+    let wrong_length = response
+        .replacen("Content-Length: 305", "Content-Length: 306", 1)
+        .into_bytes();
+    let wrong_href = response
+        .replacen("/principals/fixture/", "/principals/unknown/", 1)
+        .into_bytes();
+    assert_eq!(wrong_length.len(), valid.len());
+    assert_eq!(wrong_href.len(), valid.len());
+    assert_eq!(check(&valid[..valid.len() - 1]), Err(ScriptError::Mismatch));
+    let mut trailing = valid.clone();
+    trailing.push(b'x');
+    assert_eq!(check(&trailing), Err(ScriptError::Mismatch));
+    assert_eq!(check(&wrong_length), Err(ScriptError::Mismatch));
+    assert_eq!(check(&wrong_href), Err(ScriptError::Mismatch));
+    let mut at_limit = valid.clone();
+    at_limit.resize(4096, b'x');
+    assert_eq!(check(&at_limit), Err(ScriptError::Mismatch));
+    let mut over_limit = valid;
+    over_limit.resize(4097, b'x');
+    assert_eq!(check(&over_limit), Err(ScriptError::Limit));
+}
+
 #[test]
 fn owner_closes_connection_after_failure() -> io::Result<()> {
     let listener = LoopbackListener::bind()?;

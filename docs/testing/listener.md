@@ -62,8 +62,14 @@ bytes fails before any IO. Errors carry fixed text with no payload or
 underlying OS details.
 
 The runner handles one synchronous stream with in-memory expectations.
-It leaves extra bytes unread. Run `cargo test --locked --test script`. Use synthetic data,
-scoped threads, client timeouts, and joined peers.
+Each `Expect` step checks only the expected prefix of the incoming stream:
+it reads exactly the requested bytes and does not exclude trailing bytes
+after them. Extra bytes remain unread for later steps. To reject trailing
+bytes, extend the peer script after the expected request with a bounded read
+past the expected prefix and require EOF, or compare the complete exchange
+byte-for-byte as `noop_peer` and `received_marker` do. Run
+`cargo test --locked --test script`. Use synthetic data, scoped threads,
+client timeouts, and joined peers.
 
 For an ambiguous IMAP APPEND, see `disconnect_after_append` in
 `tests/script.rs`. The peer starts preauthenticated, prompts for the literal,
@@ -112,3 +118,16 @@ only whether it saw the marker. A positive control deliberately forwards
 the marker. The other case omits it. To add a form, update the bounded
 reader and its malformed-input cases alongside the client request builder.
 Use only synthetic data. Production redirect policy belongs in client tests.
+
+`caldav_principal_discovery_fixture` in `tests/script.rs` serves a synthetic
+`Depth: 0` PROPFIND for a principal with the existing fixture authorization
+marker and an explicit `calendar-home-set` property request. Its peer checks
+the expected request prefix through `run` and returns a deterministic 207
+Multi-Status body with DAV and CalDAV namespaces and principal and
+calendar-home-set hrefs. The client independently checks framing,
+Content-Length, exact body and EOF with bounded reads. The fixture returns
+both client and peer results, so the success and wrong-`Depth` loopback tests
+observe both errors. In-memory tests cover truncated, trailing-byte, wrong
+`Content-Length`, wrong-href and 4096/4097-byte response rejection without
+exposing payloads. Use only synthetic data. Production CalDAV parsing belongs
+in client tests.
