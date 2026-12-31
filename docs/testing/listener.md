@@ -88,6 +88,17 @@ handshake and script, then pass the TLS stream to the same `run` API with
 synthetic certificates and loopback-only trust roots. No TLS dependency belongs
 in this base.
 
+For an IMAP NOOP retry, `noop_peer` and `noop_smoke` in `tests/script.rs`
+send a PREAUTH greeting and tagged NO to `a1 NOOP`, expect `a2 NOOP` only if
+the client retries, and answer OK. The peer reads complete wire commands
+through clean EOF and returns the observed retry count. Missing or partial
+commands, wrong tags or commands, and bytes beyond the second attempt fail
+with sanitized `ScriptError` values. The smoke cases cover zero and one retry
+over loopback with scoped joined threads and a fixed deadline. In-memory
+tests cover malformed inputs. The peer checks one byte at a time so a
+short wrong command fails without waiting for the client to close.
+Retry policy belongs in production client tests.
+
 ## CalDAV redirect smoke fixture
 
 `caldav_redirect_fixture` in `tests/script.rs` binds two loopback origins on
