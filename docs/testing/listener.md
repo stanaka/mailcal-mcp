@@ -26,13 +26,15 @@ Join the peer and check its result. Returning from `accept_peer` drops the
 listener even on error. The returned stream closes separately when dropped.
 For multiple connections, borrow the listener and limit the number of accepts.
 
-For a TLS peer, wrap the accepted stream with the test server's TLS adapter.
-Use a synthetic certificate covering the loopback IP and configure the client
-with a test-only trust root. Keep identity verification enabled and avoid
-changes to system trust. Set client read and write timeouts too. The accepted
-stream's timeouts apply per blocking operation. Bound total handshake and
-script time separately with a monotonic deadline and limit bytes and steps.
-Use synthetic data only, as other local processes can connect.
+For a TLS peer, use the test-only helpers in `tests/common/tls.rs`. Generate
+an ephemeral in-memory `localhost` certificate with `rcgen` and place its
+PKCS#8 signing key in `PrivatePkcs8KeyDer`. Configure both server and client
+with `builder_with_provider` using the `ring` `default_provider` and
+`with_safe_default_protocol_versions`; avoid global crypto-provider changes.
+Build an empty `RootCertStore` containing only the exact test server
+certificate for the client. Keep identity verification enabled and avoid
+verifier overrides, system trust, disk keys, and real data. The helper uses no
+client authentication and keeps all identities private to the test process.
 
 ## Scripted loopback peers
 
@@ -54,7 +56,7 @@ remaining budget before each operation. Use `DeadlineStream::connect(&listener, 
 Dropping the stream closes the connection on
 success or failure.
 
-`run` accepts any `Read + Write`, including future TLS streams. Borrowed
+`run` accepts any `Read + Write`, including the test TLS streams. Borrowed
 `Expect` and `Send` steps omit `Debug`. Sends flush and expectations match exact
 bytes with a fixed 1 KiB scratch buffer, failing closed on missing data,
 mismatch, timeout, or IO errors. More than 128 steps or 1 MiB of aggregate
@@ -89,10 +91,21 @@ fits within `MAX_BYTES`. Production clients define their own limits.
 To exercise another response, pass its synthetic wire bytes to
 `exchange_list_reply`. Keep assertions free of message content.
 
-For TLS, run the handshake over a `DeadlineStream` so one budget covers
-handshake and script, then pass the TLS stream to the same `run` API with
-synthetic certificates and loopback-only trust roots. No TLS dependency belongs
-in this base.
+For TLS, run `rustls` `complete_io` over a `DeadlineStream` on both scoped,
+joined sides so the same `WAIT` budget covers handshake and script. Wrap each
+completed connection and stream in `StreamOwned`, pass it to the same `run`
+API for scripted greeting and command steps, and flush before dropping. Keep
+both sides alive until their scripts finish so an early close cannot race with
+a peer write or read. The positive loopback smoke test covers a scripted
+greeting and command through this path.
+
+For negative TLS tests, assert the client fails specifically with
+`rustls::Error::InvalidCertificate` by downcasting the inner error of the
+`io::Error` returned from `complete_io`. Use `wrong.invalid` to expect
+`NotValidForNameContext`, and trust an unrelated ephemeral certificate to
+expect `UnknownIssuer` or `BadSignature`. Do not accept an arbitrary IO error
+as proof of rejection. Keep TLS helper code in `tests/common/tls.rs`; production
+clients use their own trust configuration.
 
 For an IMAP NOOP retry, `noop_peer` and `noop_smoke` in `tests/script.rs`
 send a PREAUTH greeting and tagged NO to `a1 NOOP`, expect `a2 NOOP` only if
