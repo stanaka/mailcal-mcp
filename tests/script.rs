@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 const WAIT: Duration = Duration::from_secs(3);
 
 const MESSAGE: &[u8] = b"Subject: synthetic\r\n\r\nbody\r\n";
+const SYNTHETIC_LIST_LIMIT: usize = 8192;
+const LIST_REQUEST: &[u8] = b"a1 LIST \"\" \"*\"\r\n";
+const UNTERMINATED_LIST: &[u8] = b"* LIST () \"/\" \"unterminated\r\n";
 
 fn disconnect_after_append(listener: &LoopbackListener) -> Result<(), ScriptError> {
     let mut peer = DeadlineStream::accept(listener, WAIT)?;
@@ -139,6 +142,60 @@ fn expired_budget_stops_subsequent_operations() -> io::Result<()> {
         Err(ScriptError::Timeout)
     );
     Ok(())
+}
+
+fn list_fixture(listener: &LoopbackListener, reply: &[u8]) -> Result<(), ScriptError> {
+    let mut peer = DeadlineStream::accept(listener, WAIT)?;
+    run(
+        &mut peer,
+        &[
+            Send(b"* PREAUTH ready\r\n"),
+            Expect(LIST_REQUEST),
+            Send(reply),
+        ],
+    )
+}
+
+fn oversized_list_reply() -> Vec<u8> {
+    let prefix = b"* LIST () \"/\" \"";
+    let suffix = b"\"\r\n";
+    let mut reply = prefix.to_vec();
+    reply.resize(prefix.len() + SYNTHETIC_LIST_LIMIT, b'x');
+    reply.extend_from_slice(suffix);
+    assert_eq!(
+        reply.len(),
+        prefix.len() + SYNTHETIC_LIST_LIMIT + suffix.len()
+    );
+    assert!(reply.len() > SYNTHETIC_LIST_LIMIT && reply.len() < MAX_BYTES);
+    reply
+}
+
+fn exchange_list_reply(reply: &[u8]) -> io::Result<()> {
+    let listener = LoopbackListener::bind()?;
+    thread::scope(|scope| {
+        let peer = scope.spawn(|| list_fixture(&listener, reply));
+        let mut client = DeadlineStream::connect(&listener, WAIT)?;
+        run(
+            &mut client,
+            &[
+                Expect(b"* PREAUTH ready\r\n"),
+                Send(LIST_REQUEST),
+                Expect(reply),
+            ],
+        )
+        .unwrap();
+        let eof = client.read(&mut [0]);
+        peer.join().unwrap().unwrap();
+        assert_eq!(eof?, 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn imap_list_malformed_and_oversized_replies_smoke() -> io::Result<()> {
+    exchange_list_reply(UNTERMINATED_LIST)?;
+    let oversized = oversized_list_reply();
+    exchange_list_reply(&oversized)
 }
 
 #[test]
