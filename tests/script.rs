@@ -46,8 +46,9 @@ fn append_loses_connection_before_tagged_result() -> io::Result<()> {
             ],
         )
         .unwrap();
-        assert_eq!(client.read(&mut [0])?, 0);
+        let eof = client.read(&mut [0]);
         peer.join().unwrap().unwrap();
+        assert_eq!(eof?, 0);
         Ok(())
     })
 }
