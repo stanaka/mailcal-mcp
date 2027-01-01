@@ -32,3 +32,36 @@ initial post-bind snapshot. Retry on the same guard once the path is clear.
 If the first snapshot fails, a recheck fails or the entry changes, cleanup
 leaves the unverified path alone. This can leave a stale socket and its private
 directory. Use a fresh guard in that case.
+
+## Opt-in checkout socket pool
+
+`UniqueSocket::bind_in_checkout(timeout)` is explicit opt-in for tools that
+need a short path in the checkout itself. `new()` remains the private default
+and is unchanged. The pool uses only the canonical checkout root and the four
+fixed names `.test-1.sock` through `.test-4.sock`.
+
+```rust
+use std::time::Duration;
+
+let socket = socket::UniqueSocket::bind_in_checkout(Duration::from_secs(3))?;
+socket.listener()?.set_nonblocking(true)?;
+let client = std::os::unix::net::UnixStream::connect(socket.path())?;
+```
+
+An atomic `UnixListener::bind` on each name is the reservation: no lock file is
+created and no existing entry is unlinked before bind. Occupied entries,
+including regular files, symlinks, active listeners and stale sockets, are
+skipped. The call retries with bounded backoff under one monotonic deadline
+and returns `TimedOut` when all four entries stay occupied. A newly bound
+socket gets mode `0600`; setup reuses the directory and entry identity checks,
+and rollback unlinks only the exact socket created. Drop removes only the
+owned entry, using its dynamic `.test-N.sock` name, and preserves replacements
+and neighbors. It never removes the checkout directory.
+
+This scope is cooperative, same-user testing: the checkout is trusted like the
+existing helper, filesystem races are not prevented, and stale entries are
+never reclaimed, so four stale or unrelated entries can exhaust the pool.
+Another process can hold entries until the timeout expires; reap child
+processes before dropping the guard. Use private `new()` sockets for default
+tests and do not mutate a real checkout from them. The socket suite exercises
+the pool through an internal synthetic-root seam.
