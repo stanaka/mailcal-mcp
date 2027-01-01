@@ -30,10 +30,13 @@ create a fresh [test environment](docs/testing/environment.md), use a
 [child process](docs/testing/process.md) lifetime. Run sessions concurrently
 and check that each receives only its own replies and diagnostics.
 
-The [ping client](tests/common/mcp_client.rs) exchanges unframed JSON-RPC
-messages with a synthetic adapter in [the client tests](tests/mcp_client.rs).
-Use one client per session. Future transport adapters must handle framing,
-enforce deadlines and bound reads to 256 KiB before handing off a response.
+The [test client](tests/common/mcp_client.rs) exercises the
+[MCP 2025-11-25 lifecycle](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)
+with a [synthetic adapter](tests/mcp_client.rs). Create a fresh `Session` per
+connection. Call `initialize()` to validate the server reply and send
+`notifications/initialized` before calling `ping()`. A failed handshake or
+local `close()` ends the session. The adapter owns framing, deadlines and
+disconnect, and must bound reads to 256 KiB before returning a response.
 
 For example, add a scripted IMAP exchange to `tests/script.rs` and run
 `make e2e`. For a new integration test file, add its `--test` selector to
