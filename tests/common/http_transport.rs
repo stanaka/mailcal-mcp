@@ -23,6 +23,7 @@ pub struct HttpTransport<F> {
     initialized: bool,
     session_id: Option<String>,
     failed: bool,
+    expired: bool,
 }
 
 impl<F: FnMut(Post<'_>) -> io::Result<Response>> HttpTransport<F> {
@@ -32,7 +33,13 @@ impl<F: FnMut(Post<'_>) -> io::Result<Response>> HttpTransport<F> {
             initialized: false,
             session_id: None,
             failed: false,
+            expired: false,
         }
+    }
+
+    /// Whether a request carrying a session ID received HTTP 404.
+    pub fn session_expired(&self) -> bool {
+        self.expired
     }
 
     fn post(&mut self, body: &[u8], notification: bool) -> io::Result<Vec<u8>> {
@@ -42,6 +49,7 @@ impl<F: FnMut(Post<'_>) -> io::Result<Response>> HttpTransport<F> {
         }
         // Only a valid response permits another POST, even after session expiry.
         self.failed = true;
+        let had_session_id = self.session_id.is_some();
         let response = (self.exchange)(Post {
             content_type: "application/json",
             accept: "application/json, text/event-stream",
@@ -56,6 +64,11 @@ impl<F: FnMut(Post<'_>) -> io::Result<Response>> HttpTransport<F> {
             session_id,
             body: raw_body,
         } = response;
+        if status == 404 && had_session_id {
+            self.session_id = None;
+            self.expired = true;
+            return Err(invalid());
+        }
         let body = if notification {
             if status != 202 || !raw_body.is_empty() {
                 return Err(invalid());

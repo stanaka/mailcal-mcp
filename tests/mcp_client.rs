@@ -16,10 +16,12 @@ use line_transport::LineTransport;
 use mcp_client::{PingClient, PingError, Session, Transport, MAX_RESPONSE_BYTES};
 use serde_json::{json, Value};
 use std::{
+    cell::RefCell,
     collections::VecDeque,
     io::{self, BufRead, BufReader, Cursor, Read, Write},
     os::unix::net::UnixStream,
     path::Path,
+    rc::Rc,
     thread,
     time::{Duration, Instant},
 };
@@ -755,7 +757,7 @@ fn stdio_callback_panic_reaps_peer_before_joining_stderr() {
     assert!(start.elapsed() < process::TIMEOUT);
 }
 
-use http_transport::{HttpTransport, Response};
+use http_transport::{HttpTransport, Post, Response};
 
 fn http_json(body: Vec<u8>, id: Option<&str>) -> Response {
     Response {
@@ -782,6 +784,27 @@ fn http_sse(body: Vec<u8>) -> Response {
         session_id: None,
         body,
     }
+}
+
+type HttpPost = (Vec<u8>, Option<String>, Option<String>);
+
+fn shared_http_transport(
+    posts: &Rc<RefCell<Vec<HttpPost>>>,
+    responses: &Rc<RefCell<VecDeque<Response>>>,
+) -> HttpTransport<impl for<'a> FnMut(Post<'a>) -> io::Result<Response>> {
+    let posts = Rc::clone(posts);
+    let responses = Rc::clone(responses);
+    HttpTransport::new(move |post| {
+        posts.borrow_mut().push((
+            post.body.to_vec(),
+            post.session_id.map(str::to_owned),
+            post.protocol_version.map(str::to_owned),
+        ));
+        responses
+            .borrow_mut()
+            .pop_front()
+            .ok_or_else(|| io::Error::other("unexpected HTTP exchange"))
+    })
 }
 
 fn sse_message(data: &[u8]) -> Vec<u8> {
@@ -1020,4 +1043,133 @@ fn http_errors_are_terminal_and_redacted() {
         transport.request(&init_request(1)).unwrap_err().to_string(),
         "invalid HTTP exchange"
     );
+}
+
+#[test]
+fn http_session_expiry_requires_explicit_fresh_reconnect() {
+    let not_found = Response {
+        status: 404,
+        content_type: None,
+        session_id: None,
+        body: Vec::new(),
+    };
+    let responses = Rc::new(RefCell::new(VecDeque::from([
+        http_json(init_reply(1, INIT_RESULT), Some("old")),
+        http_accepted(),
+        http_json(init_reply(1, INIT_RESULT), Some("steady")),
+        http_accepted(),
+        not_found,
+        http_json(reply(2), None),
+        http_json(init_reply(1, INIT_RESULT), Some("new")),
+        http_accepted(),
+        http_json(reply(2), None),
+    ])));
+    let posts = Rc::new(RefCell::new(Vec::new()));
+
+    let mut expired = Session::new(shared_http_transport(&posts, &responses));
+    let mut steady = Session::new(shared_http_transport(&posts, &responses));
+    expired.initialize().unwrap();
+    steady.initialize().unwrap();
+    assert!(!expired.transport().session_expired());
+    assert!(!steady.transport().session_expired());
+
+    assert_eq!(expired.ping(), Err(PingError::Transport));
+    assert!(expired.transport().session_expired());
+    assert_eq!(posts.borrow().len(), 5);
+    assert_eq!(expired.ping(), Err(PingError::Transport));
+    assert_eq!(posts.borrow().len(), 5);
+
+    assert!(steady.ping().unwrap().is_empty());
+    assert!(!steady.transport().session_expired());
+
+    let mut fresh = Session::new(shared_http_transport(&posts, &responses));
+    fresh.initialize().unwrap();
+    assert!(!fresh.transport().session_expired());
+    assert!(fresh.ping().unwrap().is_empty());
+    assert!(expired.transport().session_expired());
+
+    let expected = vec![
+        (init_request(1), None, None),
+        (
+            INIT_NOTIFY.to_vec(),
+            Some("old".to_owned()),
+            Some("2025-11-25".to_owned()),
+        ),
+        (init_request(1), None, None),
+        (
+            INIT_NOTIFY.to_vec(),
+            Some("steady".to_owned()),
+            Some("2025-11-25".to_owned()),
+        ),
+        (
+            ping_request(2),
+            Some("old".to_owned()),
+            Some("2025-11-25".to_owned()),
+        ),
+        (
+            ping_request(2),
+            Some("steady".to_owned()),
+            Some("2025-11-25".to_owned()),
+        ),
+        (init_request(1), None, None),
+        (
+            INIT_NOTIFY.to_vec(),
+            Some("new".to_owned()),
+            Some("2025-11-25".to_owned()),
+        ),
+        (
+            ping_request(2),
+            Some("new".to_owned()),
+            Some("2025-11-25".to_owned()),
+        ),
+    ];
+    assert_eq!(posts.borrow().as_slice(), expected.as_slice());
+}
+
+#[test]
+fn http_404_without_id_and_other_errors_are_not_expiry() {
+    let not_found = Response {
+        status: 404,
+        content_type: None,
+        session_id: None,
+        body: Vec::new(),
+    };
+    let mut responses = [
+        http_json(init_reply(1, INIT_RESULT), None),
+        http_accepted(),
+        not_found,
+    ]
+    .into_iter();
+    let mut session = Session::new(HttpTransport::new(|post| {
+        assert_eq!(post.session_id, None);
+        Ok(responses.next().unwrap())
+    }));
+    session.initialize().unwrap();
+    assert_eq!(session.ping(), Err(PingError::Transport));
+    assert!(!session.transport().session_expired());
+    assert_eq!(session.ping(), Err(PingError::Transport));
+
+    for response in [
+        Ok(Response {
+            status: 500,
+            ..http_json(reply(2), None)
+        }),
+        Ok(Response {
+            status: 307,
+            ..http_json(reply(2), None)
+        }),
+        Err(io::Error::other("private")),
+    ] {
+        let mut responses = [
+            Ok(http_json(init_reply(1, INIT_RESULT), Some("first"))),
+            Ok(http_accepted()),
+            response,
+        ]
+        .into_iter();
+        let mut session = Session::new(HttpTransport::new(|_| responses.next().unwrap()));
+        session.initialize().unwrap();
+        assert_eq!(session.ping(), Err(PingError::Transport));
+        assert!(!session.transport().session_expired());
+        assert_eq!(session.ping(), Err(PingError::Transport));
+    }
 }
