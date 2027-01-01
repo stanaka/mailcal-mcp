@@ -1224,3 +1224,97 @@ fn http_sse_joins_data_lines_with_newline_inside_json_string() {
     assert_eq!(session.ping(), Err(PingError::InvalidResponse));
     assert!(session.ping().unwrap().is_empty());
 }
+
+#[test]
+fn http_session_expiry_reconnect_example() {
+    // BEGIN http-session-expiry-example
+    let not_found = Response {
+        status: 404,
+        content_type: None,
+        session_id: None,
+        body: Vec::new(),
+    };
+    let responses = Rc::new(RefCell::new(VecDeque::from([
+        http_json(init_reply(1, INIT_RESULT), Some("old-id")),
+        http_accepted(),
+        not_found,
+        http_json(init_reply(1, INIT_RESULT), Some("fresh-id")),
+        http_accepted(),
+        http_json(reply(2), None),
+    ])));
+    let posts = Rc::new(RefCell::new(Vec::new()));
+
+    let mut expired = Session::new(shared_http_transport(&posts, &responses));
+    expired.initialize().unwrap();
+    assert_eq!(expired.ping(), Err(PingError::Transport));
+    assert!(expired.transport().session_expired());
+    let before = posts.borrow().len();
+    assert_eq!(expired.ping(), Err(PingError::Transport));
+    assert_eq!(posts.borrow().len(), before); // no replay after expiry
+
+    let mut fresh = Session::new(shared_http_transport(&posts, &responses));
+    fresh.initialize().unwrap();
+    assert!(!fresh.transport().session_expired());
+    assert!(fresh.ping().unwrap().is_empty());
+    assert!(expired.transport().session_expired());
+
+    let posts = posts.borrow();
+    assert_eq!(posts.len(), 6);
+    assert_eq!(posts[0].1.as_deref(), None); // expired initialize
+    assert_eq!(posts[1].1.as_deref(), Some("old-id")); // expired notification
+    assert_eq!(posts[2].1.as_deref(), Some("old-id")); // expired ping
+    assert_eq!(posts[3].1.as_deref(), None); // fresh initialize
+    assert_eq!(posts[4].1.as_deref(), Some("fresh-id")); // fresh notification
+    assert_eq!(posts[5].1.as_deref(), Some("fresh-id"));
+    // END http-session-expiry-example
+}
+
+#[test]
+fn http_session_expiry_reconnect_example_matches_guide() {
+    let begin = concat!("// BEGIN ", "http-session-expiry-example");
+    let end = concat!("// END ", "http-session-expiry-example");
+    let source_lines: Vec<_> = include_str!("mcp_client.rs").lines().collect();
+    let guide_lines: Vec<_> = include_str!("../docs/testing/process.md").lines().collect();
+
+    let unique_line = |lines: &[&str], needle: &str, kind: &str| {
+        let mut matches = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.trim() == needle);
+        let (index, _) = matches
+            .next()
+            .unwrap_or_else(|| panic!("missing {kind} {needle}"));
+        assert!(matches.next().is_none(), "duplicate {kind} {needle}");
+        index
+    };
+    let start = unique_line(&source_lines, begin, "marker");
+    let stop = unique_line(&source_lines, end, "marker");
+    assert!(start < stop, "end marker precedes begin marker");
+    let body: Vec<_> = source_lines[start + 1..stop]
+        .iter()
+        .map(|line| {
+            if line.is_empty() {
+                line
+            } else {
+                line.strip_prefix("    ")
+                    .unwrap_or_else(|| panic!("body must be indented one level: {line:?}"))
+            }
+        })
+        .collect();
+
+    let fence = "```rust http-session-expiry-example";
+    let open = unique_line(&guide_lines, fence, "fence");
+    let close = guide_lines
+        .iter()
+        .enumerate()
+        .skip(open + 1)
+        .find(|(_, line)| **line == "```")
+        .map(|(index, _)| index)
+        .unwrap_or_else(|| panic!("missing closing fence after {fence}"));
+    let expected = &guide_lines[open + 1..close];
+    assert_eq!(
+        body.as_slice(),
+        expected,
+        "guide example drifted from marked test body"
+    );
+}
