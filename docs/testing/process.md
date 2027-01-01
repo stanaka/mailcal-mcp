@@ -92,13 +92,20 @@ not cover `Session` JSON-RPC validation errors such as `InvalidResponse` or
 `IdMismatch`; those consume request IDs and follow the session state rules
 instead.
 
-Place the following test body inside a `#[test]` in `tests/mcp_client.rs`,
-using its local imports and helpers (`Session`, `Response`, `Rc`, `RefCell`,
-`VecDeque`, `shared_http_transport`, `http_json`, `http_accepted`, `init_reply`,
-`INIT_RESULT`, `reply` and `PingError`), then run
-`cargo test --locked --test mcp_client`.
+The uniquely marked fence below is the body of
+`http_session_expiry_reconnect_example` in `tests/mcp_client.rs`, using its
+local imports and helpers (`Session`, `Response`, `Rc`, `RefCell`, `VecDeque`,
+`shared_http_transport`, `http_json`, `http_accepted`, `init_reply`,
+`INIT_RESULT`, `reply` and `PingError`). Run that existing test with
+`cargo test --offline --locked --test mcp_client http_session_expiry_reconnect_example`,
+or run all HTTP client tests with
+`cargo test --offline --locked --test mcp_client`.
 
-```rust
+Keep this fence synchronized with the test body between the `BEGIN` and `END`
+marker comments: `http_session_expiry_reconnect_example_matches_guide` compares
+the dedented body with this fence and fails on missing delimiters or drift.
+
+```rust http-session-expiry-example
 let not_found = Response {
     status: 404,
     content_type: None,
@@ -136,5 +143,5 @@ assert_eq!(posts[1].1.as_deref(), Some("old-id")); // expired notification
 assert_eq!(posts[2].1.as_deref(), Some("old-id")); // expired ping
 assert_eq!(posts[3].1.as_deref(), None); // fresh initialize
 assert_eq!(posts[4].1.as_deref(), Some("fresh-id")); // fresh notification
-assert_eq!(posts[5].1.as_deref(), Some("fresh-id")); // fresh ping
+assert_eq!(posts[5].1.as_deref(), Some("fresh-id"));
 ```
