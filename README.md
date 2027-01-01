@@ -11,10 +11,10 @@ Install stable Rust with Cargo, rustfmt and Clippy, GNU Make and Node.js 22+
 
 - `make test` runs locked Rust tests, including real binary smoke tests, and synthetic PR events.
 - `make e2e` runs the binary smoke, startup, subprocess, Unix socket, loopback
-  listener and scripted IMAP and CalDAV tests. These suites also run in
-  `make test`. They need no accounts, Docker or external services. If your
-  default Cargo predates Rust 2024, use `rustup run stable make e2e` with
-  an up-to-date stable toolchain.
+  listener, scripted IMAP and CalDAV tests, and the MCP ping client suite.
+  These suites also run in `make test`. They need no accounts, Docker or
+  external services. If your default Cargo predates Rust 2024, use
+  `rustup run stable make e2e` with an up-to-date stable toolchain.
 - `make check` checks formatting, runs Clippy with warnings denied, calls
   `make test` and builds the locked release binary. PR CI runs this same target.
 - For just the binary run `cargo build --release --locked`, then
@@ -29,6 +29,11 @@ create a fresh [test environment](docs/testing/environment.md), use a
 [loopback listener](docs/testing/listener.md), and bound the
 [child process](docs/testing/process.md) lifetime. Run sessions concurrently
 and check that each receives only its own replies and diagnostics.
+
+The [ping client](tests/common/mcp_client.rs) exchanges unframed JSON-RPC
+messages with a synthetic adapter in [the client tests](tests/mcp_client.rs).
+Use one client per session. Future transport adapters must handle framing,
+enforce deadlines and bound reads to 256 KiB before handing off a response.
 
 For example, add a scripted IMAP exchange to `tests/script.rs` and run
 `make e2e`. For a new integration test file, add its `--test` selector to
