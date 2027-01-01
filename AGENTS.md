@@ -151,7 +151,7 @@ Use planned targets only after they land.
 | --- | --- | --- |
 | `make test` | Available | Run Rust tests, binary smoke tests and synthetic PR policy tests (#2) |
 | `make check` | Available | Run the full PR CI check for behavioral changes, including formatting, Clippy, `make test` and a locked release build (#2) |
-| `make e2e` | Planned | Protocol or executable changes, using the real binary and local servers (#19) |
+| `make e2e` | Available | Protocol or executable changes. Runs binary smoke and harness tests plus separate local peer tests (#19, #27) |
 | `make security` | Planned | Security-sensitive changes, using local regression checks (#19, #20) |
 | `make live` | Planned | Explicit opt-in with an authorized test account only, separate from defaults and PR CI (#19) |
 
