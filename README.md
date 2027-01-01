@@ -46,10 +46,19 @@ supervised pipes so reads and writes cannot block indefinitely.
 
 For synthetic Streamable HTTP tests, pass an in-memory POST handler to
 [`HttpTransport::new`](tests/common/http_transport.rs) and wrap it in a fresh
-`Session` per client. The handler supplies parsed fields and a bounded body.
-This JSON-only fixture accepts session IDs up to 256 visible ASCII bytes.
-It rejects redirects and SSE responses. Network I/O, authentication, SSE
-and reconnection remain future work.
+`Session` per client. The handler supplies parsed fields and a body capped at
+256 KiB before decoding. `application/json` replies pass through unchanged.
+`text/event-stream` replies must be strict UTF-8 with an optional leading BOM
+and CR, LF or CRLF line endings. The fixture ignores comments and unknown
+fields, splits each field at its first colon and strips one optional leading
+space, joins multiline `data` values with newlines and dispatches on blank
+lines. Empty `data` priming may precede exactly one nonempty default or
+`message` event. Missing, duplicate or custom data events and unfinished data
+are rejected, even after a valid event. JSON-RPC validation stays in `Session`.
+Notifications require status 202 and an empty body, session IDs are limited to
+256 visible ASCII bytes, and redirects are rejected. Network I/O,
+authentication, transport-level SSE streaming and reconnection remain future
+work.
 
 For example, add a scripted IMAP exchange to `tests/script.rs` and run
 `make e2e`. For a new integration test file, add its `--test` selector to
