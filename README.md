@@ -60,6 +60,9 @@ Notifications require status 202 and an empty body, session IDs are limited to
 authentication, transport-level SSE streaming and reconnection remain future
 work.
 
+Session isolation and explicit fresh reconnect after expiry are covered in
+[the Streamable HTTP process notes](docs/testing/process.md#synthetic-streamable-http-sessions).
+
 For example, add a scripted IMAP exchange to `tests/script.rs` and run
 `make e2e`. For a new integration test file, add its `--test` selector to
 the target. PR CI already discovers all integration tests through `make check`.
