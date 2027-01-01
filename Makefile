@@ -6,7 +6,7 @@ test:
 
 e2e:
 	cargo test --all-features --locked --test smoke --test startup --test process \
-		--test socket --test listener --test script
+		--test socket --test listener --test script --test mcp_client
 
 check:
 	cargo fmt --all -- --check
