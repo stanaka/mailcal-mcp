@@ -23,3 +23,11 @@ fn unexpected_arguments_leave_stdout_clear() {
     assert!(output.stdout.is_empty());
     assert_eq!(output.stderr, b"Usage: mailcal-mcp --version\n");
 }
+
+#[test]
+fn unknown_flag_leaves_stdout_clear() {
+    let output = process::binary(&["--unknown"]).unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert_eq!(output.stderr, b"Usage: mailcal-mcp --version\n");
+}
