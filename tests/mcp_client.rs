@@ -1,8 +1,15 @@
+#[path = "common/environment.rs"]
+pub mod environment;
 #[path = "common/line_transport.rs"]
 mod line_transport;
 #[path = "common/mcp_client.rs"]
 mod mcp_client;
+#[path = "common/process.rs"]
+pub mod process;
+#[path = "common/stdio.rs"]
+mod stdio;
 
+use environment::Environment;
 use line_transport::LineTransport;
 use mcp_client::{PingClient, PingError, Session, Transport, MAX_RESPONSE_BYTES};
 use serde_json::{json, Value};
@@ -10,8 +17,9 @@ use std::{
     collections::VecDeque,
     io::{self, BufRead, BufReader, Cursor, Read, Write},
     os::unix::net::UnixStream,
+    path::Path,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 fn reply(id: u64) -> Vec<u8> {
@@ -573,4 +581,174 @@ fn session_initializes_notifies_and_pings_over_unix_stream_pair() {
         session.close();
         server.join().unwrap();
     });
+}
+
+const PEER_INIT: &str = r#"IFS= read -r line || exit 11
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"synthetic","version":"1"}}}'
+printf '%s\n' "$1" >&2
+IFS= read -r line || exit 12
+IFS= read -r line || exit 13
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{}}'
+while IFS= read -r line; do :; done
+"#;
+
+fn stdio_peer<F>(
+    script: &str,
+    arg: &str,
+    timeout: Duration,
+    callback: F,
+) -> io::Result<stdio::Output>
+where
+    F: Send + for<'a> FnOnce(&mut stdio::StdioSession<'a>) -> Result<(), PingError>,
+{
+    let env = Environment::new()?;
+    let mut command = env.command(Path::new("/bin/sh"));
+    command.args(["-c", script, "peer", arg]);
+    stdio::run(&mut command, timeout, callback)
+}
+
+#[test]
+fn stdio_session_initializes_notifies_and_pings_with_stderr_and_eof() -> io::Result<()> {
+    let output = stdio_peer(PEER_INIT, "server-ready", process::TIMEOUT, |session| {
+        session.initialize()?;
+        assert!(session.ping()?.is_empty());
+        Ok(())
+    })?;
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr == b"server-ready\n");
+    Ok(())
+}
+
+#[test]
+fn stdio_runs_are_isolated_across_repeats_and_threads() {
+    thread::scope(|scope| {
+        for worker in 0..4 {
+            scope.spawn(move || {
+                for round in 0..2 {
+                    let marker = format!("{worker}-{round}");
+                    let output = stdio_peer(PEER_INIT, &marker, process::TIMEOUT, |session| {
+                        session.initialize()?;
+                        assert!(session.ping()?.is_empty());
+                        Ok(())
+                    })
+                    .unwrap();
+                    assert_eq!(output.status.code(), Some(0));
+                    assert!(output.stderr == format!("{marker}\n").into_bytes());
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn stdio_deadline_covers_blocked_io_and_exit() {
+    let partial = r#"printf '%s' '{"jsonrpc":"2.0"'
+exec /bin/sleep 30
+"#;
+    let start = Instant::now();
+    let error = stdio_peer(partial, "", Duration::from_millis(200), |session| {
+        session.initialize()?;
+        Ok(())
+    })
+    .err()
+    .unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(start.elapsed() < process::TIMEOUT);
+
+    let start = Instant::now();
+    let error = stdio_peer(
+        "exec /bin/sleep 30 >&- 2>&-\n",
+        "",
+        Duration::from_millis(200),
+        |_| Ok(()),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(start.elapsed() < process::TIMEOUT);
+}
+
+#[test]
+fn stdio_bounds_stderr_and_rejects_overflow() {
+    let script = r#"printf '%0*d' "$1" 0 >&2
+exec /bin/sleep 30
+"#;
+    let limit = (process::LIMIT + 1).to_string();
+    let start = Instant::now();
+    let error = stdio_peer(script, &limit, process::TIMEOUT, |_| Ok(()))
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(error.to_string(), "stderr limit exceeded");
+    assert!(start.elapsed() < process::TIMEOUT);
+}
+
+#[test]
+fn stdio_rejects_malformed_and_oversized_protocol_frames() {
+    let malformed = r#"IFS= read -r line || exit 11
+printf '%s\n' 'not-json'
+exec /bin/sleep 30
+"#;
+    let oversized_script = r#"printf '%0*d' "$1" 0
+exec /bin/sleep 30
+"#;
+    let oversized = (MAX_RESPONSE_BYTES + 1).to_string();
+    for (script, arg, expected) in [
+        (malformed, "", "invalid response envelope"),
+        (oversized_script, oversized.as_str(), "transport failed"),
+    ] {
+        let start = Instant::now();
+        let error = stdio_peer(script, arg, process::TIMEOUT, |session| {
+            session.initialize()?;
+            Ok(())
+        })
+        .err()
+        .unwrap();
+        assert_eq!(error.to_string(), expected);
+        assert!(!error.to_string().contains("not-json"));
+        assert!(start.elapsed() < process::TIMEOUT);
+    }
+}
+
+#[test]
+fn stdio_reports_spawn_and_protocol_child_failures() -> io::Result<()> {
+    let env = Environment::new()?;
+    let mut missing = env.command(&env.credentials().join("missing-peer"));
+    let error = stdio::run(&mut missing, Duration::from_secs(1), |_| Ok(()))
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+
+    let error = stdio_peer("exit 9\n", "", Duration::from_secs(1), |session| {
+        session.initialize()?;
+        Ok(())
+    })
+    .err()
+    .unwrap();
+    assert_eq!(error.to_string(), "transport failed");
+    Ok(())
+}
+
+#[test]
+fn stdio_returns_nonzero_status_after_stdin_eof() -> io::Result<()> {
+    let script = r#"while IFS= read -r line; do :; done
+printf '%s\n' "$1" >&2
+exit 7
+"#;
+    let output = stdio_peer(script, "closed", Duration::from_secs(2), |_| Ok(()))?;
+    assert_eq!(output.status.code(), Some(7));
+    assert!(output.stderr == b"closed\n");
+    Ok(())
+}
+
+#[test]
+fn stdio_callback_panic_reaps_peer_before_joining_stderr() {
+    let start = Instant::now();
+    let result = std::panic::catch_unwind(|| {
+        let _ = stdio_peer("exec /bin/sleep 30", "", process::TIMEOUT, |_| {
+            panic!("synthetic callback failure")
+        });
+    });
+    assert!(result.is_err());
+    assert!(start.elapsed() < process::TIMEOUT);
 }

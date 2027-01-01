@@ -15,7 +15,7 @@ pub fn binary(args: &[&str]) -> io::Result<Output> {
     run(command.args(args), TIMEOUT)
 }
 
-struct Reap(Child);
+pub(super) struct Reap(pub(super) Child);
 
 impl Drop for Reap {
     fn drop(&mut self) {
@@ -25,7 +25,7 @@ impl Drop for Reap {
     }
 }
 
-fn capture(pipe: impl Read, overflow: &'static str) -> io::Result<Vec<u8>> {
+pub(super) fn capture(pipe: impl Read, overflow: &'static str) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     pipe.take(LIMIT as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > LIMIT {
