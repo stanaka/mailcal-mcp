@@ -1173,3 +1173,54 @@ fn http_404_without_id_and_other_errors_are_not_expiry() {
         assert_eq!(session.ping(), Err(PingError::Transport));
     }
 }
+
+#[test]
+fn http_initialized_404_expires_session_without_replay() {
+    let responses = || {
+        Rc::new(RefCell::new(VecDeque::from([
+            http_json(init_reply(1, INIT_RESULT), Some("synthetic-id")),
+            Response {
+                status: 404,
+                body: b"synthetic-body".to_vec(),
+                ..http_accepted()
+            },
+        ])))
+    };
+    let posts = Rc::new(RefCell::new(Vec::new()));
+    let mut session = Session::new(shared_http_transport(&posts, &responses()));
+    assert_eq!(session.initialize(), Err(PingError::Transport));
+    assert!(session.transport().session_expired());
+    assert_eq!(session.initialize(), Err(PingError::InvalidState));
+    assert_eq!(session.ping(), Err(PingError::InvalidState));
+    let posts = posts.borrow();
+    assert_eq!(posts.len(), 2);
+    assert_eq!(posts[0], (init_request(1), None, None));
+    assert_eq!(posts[1].0, INIT_NOTIFY);
+    assert_eq!(posts[1].1.as_deref(), Some("synthetic-id"));
+
+    // Check redaction before Session maps the I/O error to PingError.
+    let mut transport = shared_http_transport(&Rc::default(), &responses());
+    transport.request(&init_request(1)).unwrap();
+    assert_eq!(
+        transport.notify(INIT_NOTIFY).unwrap_err().to_string(),
+        "invalid HTTP exchange"
+    );
+}
+
+#[test]
+fn http_sse_joins_data_lines_with_newline_inside_json_string() {
+    // Concatenating without a newline would produce a valid ping response.
+    let mut responses = [
+        Ok(http_json(init_reply(1, INIT_RESULT), None)),
+        Ok(http_accepted()),
+        Ok(http_sse(
+            b"data: {\"jsonrpc\":\"2.\ndata: 0\",\"id\":2,\"result\":{}}\n\n".to_vec(),
+        )),
+        Ok(http_sse(sse_message(&reply(3)))),
+    ]
+    .into_iter();
+    let mut session = Session::new(HttpTransport::new(|_| responses.next().unwrap()));
+    session.initialize().unwrap();
+    assert_eq!(session.ping(), Err(PingError::InvalidResponse));
+    assert!(session.ping().unwrap().is_empty());
+}
