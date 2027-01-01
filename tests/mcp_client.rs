@@ -1,9 +1,18 @@
+#[path = "common/line_transport.rs"]
+mod line_transport;
 #[path = "common/mcp_client.rs"]
 mod mcp_client;
 
+use line_transport::LineTransport;
 use mcp_client::{PingClient, PingError, Session, Transport, MAX_RESPONSE_BYTES};
 use serde_json::{json, Value};
-use std::{collections::VecDeque, io};
+use std::{
+    collections::VecDeque,
+    io::{self, BufRead, BufReader, Cursor, Read, Write},
+    os::unix::net::UnixStream,
+    thread,
+    time::Duration,
+};
 
 fn reply(id: u64) -> Vec<u8> {
     format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{}}}}"#).into_bytes()
@@ -383,4 +392,185 @@ fn session_ping_consumes_ids_on_failure() {
     assert_eq!(session.ping().unwrap_err(), PingError::InvalidResponse);
     assert!(session.ping().unwrap().is_empty());
     assert_eq!(session.transport().log, initialized_log(&[2, 3, 4]));
+}
+
+fn read_server_frame(reader: &mut BufReader<UnixStream>) -> Value {
+    let mut line = Vec::new();
+    let count = reader
+        .take(MAX_RESPONSE_BYTES as u64 + 1)
+        .read_until(b'\n', &mut line)
+        .unwrap();
+    assert!(count > 0);
+    assert_eq!(line.pop(), Some(b'\n'));
+    serde_json::from_slice(&line).unwrap()
+}
+
+fn write_server_frame(reader: &mut BufReader<UnixStream>, payload: &[u8]) {
+    let stream = reader.get_mut();
+    stream.write_all(payload).unwrap();
+    stream.write_all(b"\n").unwrap();
+    stream.flush().unwrap();
+}
+
+#[test]
+fn line_transport_fragments_coalesces_and_preserves_frames() {
+    let mut transport = LineTransport::new(
+        BufReader::with_capacity(2, Cursor::new(b"first\r\nsecond\n".to_vec())),
+        Vec::new(),
+    );
+    assert_eq!(transport.request(b"a").unwrap(), b"first");
+    assert_eq!(transport.request(b"b").unwrap(), b"second");
+    assert_eq!(transport.writer(), b"a\nb\n");
+}
+
+#[test]
+fn line_transport_enforces_exact_and_over_limits_without_reuse() {
+    let mut exact = vec![b'x'; MAX_RESPONSE_BYTES];
+    exact.push(b'\n');
+    let mut transport = LineTransport::new(BufReader::new(Cursor::new(exact)), Vec::new());
+    assert_eq!(transport.request(b"q").unwrap().len(), MAX_RESPONSE_BYTES);
+
+    let mut crlf = vec![b'x'; MAX_RESPONSE_BYTES];
+    crlf.extend_from_slice(b"\r\nnext\n");
+    let mut transport = LineTransport::new(Cursor::new(crlf), Vec::new());
+    assert_eq!(transport.request(b"q").unwrap().len(), MAX_RESPONSE_BYTES);
+    assert_eq!(transport.request(b"q").unwrap(), b"next");
+
+    let mut input = Cursor::new(vec![b'x'; MAX_RESPONSE_BYTES * 2]);
+    let mut transport = LineTransport::new(&mut input, Vec::new());
+    assert!(transport.request(b"q").is_err());
+    assert_eq!(input.position(), MAX_RESPONSE_BYTES as u64 + 1);
+
+    let large = vec![b'x'; MAX_RESPONSE_BYTES];
+    let mut transport =
+        LineTransport::new(BufReader::new(Cursor::new(b"ok\n".to_vec())), Vec::new());
+    assert_eq!(transport.request(&large).unwrap(), b"ok");
+    assert_eq!(transport.writer().len(), MAX_RESPONSE_BYTES + 1);
+    assert_eq!(transport.writer().last(), Some(&b'\n'));
+
+    let mut oversized = vec![b'x'; MAX_RESPONSE_BYTES + 1];
+    oversized.push(b'\n');
+    let mut transport = LineTransport::new(BufReader::new(Cursor::new(oversized)), Vec::new());
+    assert!(transport.request(b"q").is_err());
+    assert_eq!(transport.writer(), b"q\n");
+    assert!(transport.request(b"q").is_err());
+    assert_eq!(transport.writer(), b"q\n");
+
+    let oversized = vec![b'x'; MAX_RESPONSE_BYTES + 1];
+    let mut transport =
+        LineTransport::new(BufReader::new(Cursor::new(b"ok\n".to_vec())), Vec::new());
+    assert!(transport.request(&oversized).is_err());
+    assert!(transport.writer().is_empty());
+    assert!(transport.notify(b"q").is_err());
+}
+
+#[test]
+fn line_transport_rejects_bad_frames_with_fixed_errors_and_poisons() {
+    for bad in [&b""[..], b"secret\n", b"secret\r", b"secret\rpart"] {
+        let mut transport =
+            LineTransport::new(BufReader::new(Cursor::new(b"ok\n".to_vec())), Vec::new());
+        let error = transport.request(bad).unwrap_err();
+        assert!(!error.to_string().contains("secret"));
+        assert!(transport.writer().is_empty());
+        assert!(transport.request(b"q").is_err());
+    }
+    for bad in [&b"\n"[..], b"\r\n", b"secret\rpart\n", b"secret"] {
+        let mut transport =
+            LineTransport::new(BufReader::new(Cursor::new(bad.to_vec())), Vec::new());
+        let error = transport.request(b"q").unwrap_err();
+        assert!(!error.to_string().contains("secret"));
+        assert!(transport.notify(b"q").is_err());
+    }
+}
+
+struct FailingWriter {
+    writes: usize,
+}
+
+impl Write for FailingWriter {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        self.writes += 1;
+        Err(io::Error::other("secret"))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct FlushFailingWriter {
+    flushes: usize,
+}
+
+impl Write for FlushFailingWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flushes += 1;
+        Err(io::Error::other("secret flush"))
+    }
+}
+
+#[test]
+fn line_transport_poisons_after_io_failure_and_notify_never_reads() {
+    let mut transport = LineTransport::new(
+        BufReader::new(Cursor::new(b"ok\n".to_vec())),
+        FailingWriter { writes: 0 },
+    );
+    let error = transport.request(b"q").unwrap_err();
+    assert!(!error.to_string().contains("secret"));
+    assert_eq!(transport.writer().writes, 1);
+    assert!(transport.request(b"q").is_err());
+    assert_eq!(transport.writer().writes, 1);
+
+    let mut transport =
+        LineTransport::new(BufReader::new(Cursor::new(b"reply\n".to_vec())), Vec::new());
+    transport.notify(b"note").unwrap();
+    assert_eq!(transport.request(b"q").unwrap(), b"reply");
+    assert_eq!(transport.writer(), b"note\nq\n");
+}
+
+#[test]
+fn line_transport_flushes_before_read_and_poisons_on_flush_failure() {
+    let mut reader = Cursor::new(b"ok\n");
+    let mut transport = LineTransport::new(&mut reader, FlushFailingWriter { flushes: 0 });
+    let error = transport.request(b"q").unwrap_err();
+    assert!(!error.to_string().contains("secret"));
+    assert_eq!(transport.writer().flushes, 1);
+    assert!(transport.request(b"q").is_err());
+    assert_eq!(transport.writer().flushes, 1);
+    assert_eq!(reader.position(), 0);
+}
+
+#[test]
+fn session_initializes_notifies_and_pings_over_unix_stream_pair() {
+    let (client_stream, server_stream) = UnixStream::pair().unwrap();
+    let timeout = Some(Duration::from_secs(5));
+    for stream in [&client_stream, &server_stream] {
+        stream.set_read_timeout(timeout).unwrap();
+        stream.set_write_timeout(timeout).unwrap();
+    }
+    let reader = BufReader::new(client_stream.try_clone().unwrap());
+    thread::scope(|scope| {
+        let server = scope.spawn(move || {
+            let mut reader = BufReader::new(server_stream);
+            let init = read_server_frame(&mut reader);
+            assert_eq!(init["method"], "initialize");
+            assert_eq!(init["id"], 1);
+            write_server_frame(&mut reader, &init_reply(1, INIT_RESULT));
+            let notification = read_server_frame(&mut reader);
+            assert_eq!(notification["method"], "notifications/initialized");
+            assert!(notification.get("id").is_none());
+            let ping = read_server_frame(&mut reader);
+            assert_eq!(ping["method"], "ping");
+            write_server_frame(&mut reader, &reply(ping["id"].as_u64().unwrap()));
+        });
+        let mut session = Session::new(LineTransport::new(reader, client_stream));
+        session.initialize().unwrap();
+        assert!(session.ping().unwrap().is_empty());
+        session.close();
+        server.join().unwrap();
+    });
 }

@@ -38,6 +38,12 @@ connection. Call `initialize()` to validate the server reply and send
 local `close()` ends the session. The adapter owns framing, deadlines and
 disconnect, and must bound reads to 256 KiB before returning a response.
 
+For stdio or Unix streams, use the test-only
+[`LineTransport`](tests/common/line_transport.rs). It writes and flushes one
+LF-terminated message per call, accepts LF or CRLF replies and refuses further
+operations after a framing or I/O error. The caller must supply deadline-bound streams or
+supervised pipes so reads and writes cannot block indefinitely.
+
 For example, add a scripted IMAP exchange to `tests/script.rs` and run
 `make e2e`. For a new integration test file, add its `--test` selector to
 the target. PR CI already discovers all integration tests through `make check`.
