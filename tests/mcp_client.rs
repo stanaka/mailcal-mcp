@@ -1,5 +1,7 @@
 #[path = "common/environment.rs"]
 pub mod environment;
+#[path = "common/http_transport.rs"]
+mod http_transport;
 #[path = "common/line_transport.rs"]
 mod line_transport;
 #[path = "common/mcp_client.rs"]
@@ -751,4 +753,131 @@ fn stdio_callback_panic_reaps_peer_before_joining_stderr() {
     });
     assert!(result.is_err());
     assert!(start.elapsed() < process::TIMEOUT);
+}
+
+use http_transport::{HttpTransport, Response};
+
+fn http_json(body: Vec<u8>, id: Option<&str>) -> Response {
+    Response {
+        status: 200,
+        content_type: Some("application/json"),
+        session_id: id.map(str::to_owned),
+        body,
+    }
+}
+
+fn http_accepted() -> Response {
+    Response {
+        status: 202,
+        content_type: None,
+        session_id: None,
+        body: vec![],
+    }
+}
+
+#[test]
+fn http_posts_keep_session_headers_isolated() {
+    let long = "!~".repeat(128);
+    let mut sessions = [Some(long.as_str()), None, Some("other")].map(|id| {
+        let mut step = 0;
+        Session::new(HttpTransport::new(move |post| {
+            assert_eq!(post.content_type, "application/json");
+            assert_eq!(post.accept, "application/json, text/event-stream");
+            assert_eq!(post.protocol_version, (step > 0).then_some("2025-11-25"));
+            assert_eq!(post.session_id, if step == 0 { None } else { id });
+            step += 1;
+            Ok(match step {
+                1 => {
+                    assert_eq!(post.body, init_request(1));
+                    http_json(init_reply(1, INIT_RESULT), id)
+                }
+                2 => {
+                    assert_eq!(post.body, INIT_NOTIFY);
+                    http_accepted()
+                }
+                _ => {
+                    assert_eq!(post.body, br#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#);
+                    http_json(reply(2), None)
+                }
+            })
+        }))
+    });
+    for session in &mut sessions {
+        session.initialize().unwrap();
+    }
+    for session in &mut sessions {
+        assert!(session.ping().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn http_rejects_invalid_initial_ids_and_notification_responses() {
+    for id in ["", "a b", "a\r\nb", "é", "\x7f", &"x".repeat(257)] {
+        let mut session = Session::new(HttpTransport::new(|post| {
+            assert_eq!(post.body, init_request(1));
+            Ok(http_json(init_reply(1, INIT_RESULT), Some(id)))
+        }));
+        assert_eq!(session.initialize(), Err(PingError::Transport));
+    }
+    for response in [
+        Response {
+            status: 200,
+            ..http_accepted()
+        },
+        Response {
+            body: vec![0],
+            ..http_accepted()
+        },
+        Response {
+            session_id: Some("late".into()),
+            ..http_accepted()
+        },
+    ] {
+        let mut responses = [http_json(init_reply(1, INIT_RESULT), None), response].into_iter();
+        let mut session = Session::new(HttpTransport::new(|_| Ok(responses.next().unwrap())));
+        assert_eq!(session.initialize(), Err(PingError::Transport));
+        assert_eq!(session.ping(), Err(PingError::InvalidState));
+    }
+}
+
+#[test]
+fn http_errors_are_terminal_and_redacted() {
+    let valid = || http_json(reply(2), None);
+    for response in [
+        Ok(Response {
+            status: 307,
+            ..valid()
+        }),
+        Ok(Response {
+            status: 404,
+            ..valid()
+        }),
+        Ok(Response {
+            content_type: Some("text/event-stream"),
+            ..valid()
+        }),
+        Ok(Response {
+            content_type: None,
+            ..valid()
+        }),
+        Ok(http_json(reply(2), Some("changed"))),
+        Ok(http_json(vec![0; MAX_RESPONSE_BYTES + 1], None)),
+        Err(io::Error::other("private")),
+    ] {
+        let mut responses = [
+            Ok(http_json(init_reply(1, INIT_RESULT), Some("first"))),
+            Ok(http_accepted()),
+            response,
+        ]
+        .into_iter();
+        let mut session = Session::new(HttpTransport::new(|_| responses.next().unwrap()));
+        session.initialize().unwrap();
+        assert_eq!(session.ping(), Err(PingError::Transport));
+        assert_eq!(session.ping(), Err(PingError::Transport));
+    }
+    let mut transport = HttpTransport::new(|_| Err(io::Error::other("private")));
+    assert_eq!(
+        transport.request(&init_request(1)).unwrap_err().to_string(),
+        "invalid HTTP exchange"
+    );
 }
