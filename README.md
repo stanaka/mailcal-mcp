@@ -44,6 +44,13 @@ LF-terminated message per call, accepts LF or CRLF replies and refuses further
 operations after a framing or I/O error. The caller must supply deadline-bound streams or
 supervised pipes so reads and writes cannot block indefinitely.
 
+For synthetic Streamable HTTP tests, pass an in-memory POST handler to
+[`HttpTransport::new`](tests/common/http_transport.rs) and wrap it in a fresh
+`Session` per client. The handler supplies parsed fields and a bounded body.
+This JSON-only fixture accepts session IDs up to 256 visible ASCII bytes.
+It rejects redirects and SSE responses. Network I/O, authentication, SSE
+and reconnection remain future work.
+
 For example, add a scripted IMAP exchange to `tests/script.rs` and run
 `make e2e`. For a new integration test file, add its `--test` selector to
 the target. PR CI already discovers all integration tests through `make check`.
