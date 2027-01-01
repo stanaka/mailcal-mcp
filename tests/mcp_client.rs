@@ -775,6 +775,22 @@ fn http_accepted() -> Response {
     }
 }
 
+fn http_sse(body: Vec<u8>) -> Response {
+    Response {
+        status: 200,
+        content_type: Some("text/event-stream"),
+        session_id: None,
+        body,
+    }
+}
+
+fn sse_message(data: &[u8]) -> Vec<u8> {
+    let mut body = b"data: ".to_vec();
+    body.extend_from_slice(data);
+    body.extend_from_slice(b"\n\n");
+    body
+}
+
 #[test]
 fn http_posts_keep_session_headers_isolated() {
     let long = "!~".repeat(128);
@@ -837,6 +853,130 @@ fn http_rejects_invalid_initial_ids_and_notification_responses() {
         let mut session = Session::new(HttpTransport::new(|_| Ok(responses.next().unwrap())));
         assert_eq!(session.initialize(), Err(PingError::Transport));
         assert_eq!(session.ping(), Err(PingError::InvalidState));
+    }
+}
+
+#[test]
+fn http_sse_initializes_and_pings_with_framed_events() {
+    let mut init = b"\xef\xbb\xbf: leading comment\r\nid: 7\ndata:\r\r".to_vec();
+    init.extend_from_slice(b"event: message\r\n");
+    init.extend_from_slice(b"data:  {\"jsonrpc\":\"2.0\",\r\n");
+    init.extend_from_slice(b"data: \"id\":1,\"result\":");
+    init.extend_from_slice(INIT_RESULT.as_bytes());
+    init.extend_from_slice(b"}\r\n\r\n");
+    let ping_body = sse_message(&reply(2));
+    let mut step = 0;
+    let mut session = Session::new(HttpTransport::new(move |post| {
+        assert_eq!(post.content_type, "application/json");
+        assert_eq!(post.accept, "application/json, text/event-stream");
+        step += 1;
+        Ok(match step {
+            1 => {
+                assert_eq!(post.body, init_request(1));
+                assert_eq!(post.protocol_version, None);
+                assert_eq!(post.session_id, None);
+                Response {
+                    session_id: Some("sse".into()),
+                    ..http_sse(init.clone())
+                }
+            }
+            2 => {
+                assert_eq!(post.body, INIT_NOTIFY);
+                assert_eq!(post.protocol_version, Some("2025-11-25"));
+                assert_eq!(post.session_id, Some("sse"));
+                http_accepted()
+            }
+            _ => {
+                assert_eq!(post.body, ping_request(2));
+                assert_eq!(post.protocol_version, Some("2025-11-25"));
+                assert_eq!(post.session_id, Some("sse"));
+                http_sse(ping_body.clone())
+            }
+        })
+    }));
+    session.initialize().unwrap();
+    assert!(session.ping().unwrap().is_empty());
+}
+
+#[test]
+fn http_sse_leaves_jsonrpc_validation_to_session() {
+    let mut responses = [
+        Ok(http_sse(sse_message(&init_reply(1, INIT_RESULT)))),
+        Ok(http_accepted()),
+        Ok(http_sse(sse_message(b"not json"))),
+        Ok(http_sse(sse_message(
+            b"{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{}}",
+        ))),
+        Ok(http_sse(sse_message(&reply(4)))),
+    ]
+    .into_iter();
+    let mut session = Session::new(HttpTransport::new(|_| responses.next().unwrap()));
+    session.initialize().unwrap();
+    assert_eq!(session.ping(), Err(PingError::InvalidResponse));
+    assert_eq!(session.ping(), Err(PingError::IdMismatch));
+    assert!(session.ping().unwrap().is_empty());
+
+    let mut session = Session::new(HttpTransport::new(|_| {
+        Ok(http_sse(sse_message(b"not json")))
+    }));
+    assert_eq!(session.initialize(), Err(PingError::InvalidResponse));
+    assert_eq!(session.ping(), Err(PingError::InvalidState));
+}
+
+#[test]
+fn http_sse_bounds_raw_body_before_decoding() {
+    let mut exact = sse_message(&reply(2));
+    exact.resize(MAX_RESPONSE_BYTES, b'c');
+    let mut responses = [
+        Ok(http_sse(sse_message(&init_reply(1, INIT_RESULT)))),
+        Ok(http_accepted()),
+        Ok(http_sse(exact)),
+    ]
+    .into_iter();
+    let mut session = Session::new(HttpTransport::new(|_| responses.next().unwrap()));
+    session.initialize().unwrap();
+    assert!(session.ping().unwrap().is_empty());
+
+    let mut oversized = sse_message(&reply(2));
+    oversized.resize(MAX_RESPONSE_BYTES + 1, b'c');
+    let mut responses = [
+        Ok(http_sse(sse_message(&init_reply(1, INIT_RESULT)))),
+        Ok(http_accepted()),
+        Ok(http_sse(oversized)),
+    ]
+    .into_iter();
+    let mut session = Session::new(HttpTransport::new(|_| responses.next().unwrap()));
+    session.initialize().unwrap();
+    assert_eq!(session.ping(), Err(PingError::Transport));
+    assert_eq!(session.ping(), Err(PingError::Transport));
+}
+
+#[test]
+fn http_sse_rejects_malformed_framing_and_poisons() {
+    let valid = String::from_utf8(reply(2)).unwrap();
+    let cases = [
+        Vec::new(),
+        b": comment\nid: 7\nevent: message\n\n".to_vec(),
+        b"data:\n\n".to_vec(),
+        b"event: custom\ndata: {}\n\n".to_vec(),
+        format!("data: {valid}\n\ndata: {valid}\n\n").into_bytes(),
+        format!("data: {valid}\n\nevent: custom\ndata: {valid}\n\n").into_bytes(),
+        format!("data: {valid}\n").into_bytes(),
+        format!("data: {valid}\n\ndata: partial\n").into_bytes(),
+        format!("data: {valid}\n\ndata:\n\n").into_bytes(),
+        b"data: \xff\n\n".to_vec(),
+    ];
+    for body in cases {
+        let mut responses = [
+            Ok(http_sse(sse_message(&init_reply(1, INIT_RESULT)))),
+            Ok(http_accepted()),
+            Ok(http_sse(body)),
+        ]
+        .into_iter();
+        let mut session = Session::new(HttpTransport::new(|_| responses.next().unwrap()));
+        session.initialize().unwrap();
+        assert_eq!(session.ping(), Err(PingError::Transport));
+        assert_eq!(session.ping(), Err(PingError::Transport));
     }
 }
 
