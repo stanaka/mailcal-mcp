@@ -66,3 +66,75 @@ Use trusted, bounded callbacks that block only on the session pipes. As with one
 must not pass inherited pipes to descendants, or cleanup can still stall.
 Use `/bin/sh` builtins or `exec` replacement through `Environment` for
 synthetic peers.
+
+## Synthetic Streamable HTTP sessions
+
+`tests/common/http_transport.rs` is an in-memory POST fixture for the JSON and
+`text/event-stream` subset of Streamable HTTP, not live networking. It exercises
+no sockets, TLS, authentication, streaming reconnect or cross-process state.
+Non-notification replies must be HTTP 200 and are capped at
+`MAX_RESPONSE_BYTES` (256 KiB) on the raw body before JSON or SSE handling.
+Notification replies must be empty HTTP 202 responses. The fixture mirrors the
+framing, status and session-ID bounds described in
+[the README](../../README.md).
+
+Create a fresh `Session` with its own `HttpTransport` per client. Any HTTP
+transport exchange error marks that `HttpTransport` failed and stops further
+POSTs, including replay attempts; this covers exchange closure failures,
+unexpected status or content type, oversized reply bodies, malformed SSE
+framing, invalid session IDs and non-empty or non-202 notification replies.
+Only an HTTP 404 on a request that carried an outgoing session ID clears that
+ID and marks `session_expired()` true; a 404 without an outgoing session ID or
+any other exchange error does not mark expiry, though it still stops further
+POSTs. Recovery from a failed transport requires a fresh `Session` and a fresh
+`HttpTransport`, followed by `initialize()`. These transport-exchange rules do
+not cover `Session` JSON-RPC validation errors such as `InvalidResponse` or
+`IdMismatch`; those consume request IDs and follow the session state rules
+instead.
+
+Place the following test body inside a `#[test]` in `tests/mcp_client.rs`,
+using its local imports and helpers (`Session`, `Response`, `Rc`, `RefCell`,
+`VecDeque`, `shared_http_transport`, `http_json`, `http_accepted`, `init_reply`,
+`INIT_RESULT`, `reply` and `PingError`), then run
+`cargo test --locked --test mcp_client`.
+
+```rust
+let not_found = Response {
+    status: 404,
+    content_type: None,
+    session_id: None,
+    body: Vec::new(),
+};
+let responses = Rc::new(RefCell::new(VecDeque::from([
+    http_json(init_reply(1, INIT_RESULT), Some("old-id")),
+    http_accepted(),
+    not_found,
+    http_json(init_reply(1, INIT_RESULT), Some("fresh-id")),
+    http_accepted(),
+    http_json(reply(2), None),
+])));
+let posts = Rc::new(RefCell::new(Vec::new()));
+
+let mut expired = Session::new(shared_http_transport(&posts, &responses));
+expired.initialize().unwrap();
+assert_eq!(expired.ping(), Err(PingError::Transport));
+assert!(expired.transport().session_expired());
+let before = posts.borrow().len();
+assert_eq!(expired.ping(), Err(PingError::Transport));
+assert_eq!(posts.borrow().len(), before); // no replay after expiry
+
+let mut fresh = Session::new(shared_http_transport(&posts, &responses));
+fresh.initialize().unwrap();
+assert!(!fresh.transport().session_expired());
+assert!(fresh.ping().unwrap().is_empty());
+assert!(expired.transport().session_expired());
+
+let posts = posts.borrow();
+assert_eq!(posts.len(), 6);
+assert_eq!(posts[0].1.as_deref(), None); // expired initialize
+assert_eq!(posts[1].1.as_deref(), Some("old-id")); // expired notification
+assert_eq!(posts[2].1.as_deref(), Some("old-id")); // expired ping
+assert_eq!(posts[3].1.as_deref(), None); // fresh initialize
+assert_eq!(posts[4].1.as_deref(), Some("fresh-id")); // fresh notification
+assert_eq!(posts[5].1.as_deref(), Some("fresh-id")); // fresh ping
+```
