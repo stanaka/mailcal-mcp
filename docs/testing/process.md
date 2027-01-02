@@ -67,6 +67,48 @@ must not pass inherited pipes to descendants, or cleanup can still stall.
 Use `/bin/sh` builtins or `exec` replacement through `Environment` for
 synthetic peers.
 
+## Unix stream session pairs
+
+The runnable tests from #110 and #111 in `tests/mcp_client.rs` are
+`concurrent_unix_sessions_isolate_failure_and_restart_handshake_ids` and
+`session_eof_mid_ping_reply_poisons_without_replay`. They extend the synthetic
+stdio pattern to in-process peers using `UnixStream::pair()`, `Session` and
+`LineTransport`.
+
+Create fresh `UnixStream::pair()` connections per session. Clone the client
+stream for `BufReader` and keep the original for writes. Run the interactive
+concurrent #110 peers in scoped threads. Set bounded read and write timeouts on
+both ends of every pair. Timeouts bound each operation, not the overall test.
+
+For #110, both sessions initialize with ID 1 and ping with ID 2. Numeric values
+match while counters stay independent. Session A's peer drops between requests.
+A's next ping fails with `PingError::Transport` and poisons its transport.
+Session B continues with ping ID 3. A fresh pair initializes at 1 and pings at
+2.
+
+For #111, on the test thread preload a newline-terminated initialize reply,
+then a valid JSON ping reply with no trailing newline. Half-close only the peer
+write side via `Shutdown::Write`. The first `ping` fails on EOF; the second
+fails locally without writing. Drop the session, then read the peer's input
+under a byte cap. The wire holds exactly one initialize request, one
+notification and one ping request.
+
+`LineTransport` fails permanently on a framing or I/O error. Keep a failed
+transport unusable so no replay reaches the wire. Recovery requires a fresh
+pair, `Session` and `LineTransport`, then a new handshake with restarted IDs.
+
+These pairs are anonymous in-process streams with no filesystem path,
+listener, bind permission, directory cleanup or checkout socket pool. Use
+[unique test sockets](socket.md) only for code that creates or connects to a
+filesystem socket. This is synthetic coverage and does not cover #27
+real-binary clients.
+
+Run both tests.
+
+```sh
+cargo test --offline --locked --test mcp_client -- --exact session_eof_mid_ping_reply_poisons_without_replay concurrent_unix_sessions_isolate_failure_and_restart_handshake_ids
+```
+
 ## Synthetic Streamable HTTP sessions
 
 `tests/common/http_transport.rs` is an in-memory POST fixture for the JSON and
