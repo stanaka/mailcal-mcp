@@ -359,6 +359,41 @@ fn checkout_pool_skips_occupied_entries_then_reuses_freed_slot() -> io::Result<(
 }
 
 #[test]
+fn checkout_pool_unwind_releases_owned_slot_and_preserves_neighbors() -> io::Result<()> {
+    let (_guard, root) = private_checkout()?;
+    let owned = UniqueSocket::bind_in_checkout_at(&root, Duration::from_secs(1))?;
+    let held = UniqueSocket::bind_in_checkout_at(&root, Duration::from_secs(1))?;
+    let owned_path = owned.path().to_owned();
+    let held_path = held.path().to_owned();
+    assert_eq!(owned_path.file_name().unwrap(), ".test-1.sock");
+    assert_eq!(held_path.file_name().unwrap(), ".test-2.sock");
+    let unrelated = root.join("unrelated");
+    fs::write(&unrelated, b"keep")?;
+    let before = unrelated.symlink_metadata()?;
+    assert!(std::panic::catch_unwind(move || {
+        let _owned = owned;
+        panic!("synthetic failure");
+    })
+    .is_err());
+    assert!(!owned_path.try_exists()?);
+    UnixStream::connect(&held_path)?;
+    let rebound = UniqueSocket::bind_in_checkout_at(&root, Duration::from_secs(1))?;
+    assert_eq!(rebound.path(), owned_path);
+    UnixStream::connect(&held_path)?;
+    let after = unrelated.symlink_metadata()?;
+    assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+    assert_eq!(fs::read(&unrelated)?, b"keep");
+    drop(rebound);
+    drop(held);
+    assert!(!owned_path.try_exists()?);
+    assert!(!held_path.try_exists()?);
+    assert_eq!(fs::read(&unrelated)?, b"keep");
+    assert!(root.try_exists()?);
+    fs::remove_file(&unrelated)?;
+    Ok(())
+}
+
+#[test]
 fn checkout_pool_reserves_across_processes() -> io::Result<()> {
     let env = Environment::new()?;
     let root = env.credentials();
