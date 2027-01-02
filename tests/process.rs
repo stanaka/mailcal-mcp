@@ -8,6 +8,7 @@ mod process;
 use environment::Environment;
 use process::{binary, run, LIMIT, TIMEOUT};
 use std::io::{self, ErrorKind};
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::Output;
 use std::thread;
@@ -56,15 +57,24 @@ fn deadline_applies_before_and_after_pipe_eof() {
 
 #[test]
 fn repeated_parallel_runs_keep_results_separate() {
+    let version = concat!("mailcal-mcp ", env!("CARGO_PKG_VERSION"), "\n").as_bytes();
+    let usage = b"Usage: mailcal-mcp --version\n";
     thread::scope(|scope| {
         for valid in [true, false] {
             scope.spawn(move || {
                 for _ in 0..3 {
                     let arg = if valid { "--version" } else { "invalid" };
                     let output = binary(&[arg]).unwrap();
-                    assert_eq!(output.status.success(), valid);
-                    assert_eq!(output.stdout.is_empty(), !valid);
-                    assert_eq!(output.stderr.is_empty(), valid);
+                    if valid {
+                        assert_eq!(output.status.code(), Some(0));
+                        assert!(output.stdout == version);
+                        assert!(output.stderr.is_empty());
+                    } else {
+                        assert!(matches!(output.status.code(), Some(code) if code != 0));
+                        assert_eq!(output.status.signal(), None);
+                        assert!(output.stdout.is_empty());
+                        assert!(output.stderr == usage);
+                    }
                 }
             });
         }
