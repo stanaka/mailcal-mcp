@@ -23,6 +23,7 @@ use std::{
     os::unix::net::UnixStream,
     path::Path,
     rc::Rc,
+    sync::mpsc::sync_channel,
     thread,
     time::{Duration, Instant},
 };
@@ -1317,6 +1318,99 @@ fn http_initialized_404_expires_session_without_replay() {
         transport.notify(INIT_NOTIFY).unwrap_err().to_string(),
         "invalid HTTP exchange"
     );
+}
+
+#[test]
+fn concurrent_http_sessions_isolate_expiry_and_ids() {
+    let (steady_tx, steady_rx) = sync_channel(2);
+    let (expired_tx, expired_rx) = sync_channel(2);
+
+    thread::scope(|scope| {
+        let steady = scope.spawn(move || {
+            let responses = Rc::new(RefCell::new(VecDeque::from([
+                http_json(init_reply(1, INIT_RESULT), Some("steady")),
+                http_accepted(),
+                http_json(reply(2), None),
+                http_json(reply(3), None),
+            ])));
+            let posts = Rc::new(RefCell::new(Vec::new()));
+            let mut session = Session::new(shared_http_transport(&posts, &responses));
+            session.initialize().unwrap();
+            assert!(!session.transport().session_expired());
+            steady_tx.try_send(()).unwrap();
+            expired_rx.recv_timeout(process::TIMEOUT).unwrap();
+
+            assert!(session.ping().unwrap().is_empty());
+            assert!(!session.transport().session_expired());
+            steady_tx.try_send(()).unwrap();
+            expired_rx.recv_timeout(process::TIMEOUT).unwrap();
+
+            assert!(session.ping().unwrap().is_empty());
+            assert!(!session.transport().session_expired());
+            let expected = vec![
+                (init_request(1), None, None),
+                (
+                    INIT_NOTIFY.to_vec(),
+                    Some("steady".to_owned()),
+                    Some("2025-11-25".to_owned()),
+                ),
+                (
+                    ping_request(2),
+                    Some("steady".to_owned()),
+                    Some("2025-11-25".to_owned()),
+                ),
+                (
+                    ping_request(3),
+                    Some("steady".to_owned()),
+                    Some("2025-11-25".to_owned()),
+                ),
+            ];
+            assert_eq!(posts.borrow().as_slice(), expected.as_slice());
+        });
+
+        let expired = scope.spawn(move || {
+            let responses = Rc::new(RefCell::new(VecDeque::from([
+                http_json(init_reply(1, INIT_RESULT), Some("expired")),
+                http_accepted(),
+                Response {
+                    status: 404,
+                    content_type: None,
+                    session_id: None,
+                    body: Vec::new(),
+                },
+            ])));
+            let posts = Rc::new(RefCell::new(Vec::new()));
+            let mut session = Session::new(shared_http_transport(&posts, &responses));
+            session.initialize().unwrap();
+            assert!(!session.transport().session_expired());
+            expired_tx.try_send(()).unwrap();
+            steady_rx.recv_timeout(process::TIMEOUT).unwrap();
+
+            steady_rx.recv_timeout(process::TIMEOUT).unwrap();
+            assert_eq!(session.ping(), Err(PingError::Transport));
+            assert!(session.transport().session_expired());
+            expired_tx.try_send(()).unwrap();
+
+            assert_eq!(session.ping(), Err(PingError::Transport));
+            let expected = vec![
+                (init_request(1), None, None),
+                (
+                    INIT_NOTIFY.to_vec(),
+                    Some("expired".to_owned()),
+                    Some("2025-11-25".to_owned()),
+                ),
+                (
+                    ping_request(2),
+                    Some("expired".to_owned()),
+                    Some("2025-11-25".to_owned()),
+                ),
+            ];
+            assert_eq!(posts.borrow().as_slice(), expected.as_slice());
+        });
+
+        steady.join().unwrap();
+        expired.join().unwrap();
+    });
 }
 
 #[test]
