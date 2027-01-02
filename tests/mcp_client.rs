@@ -19,6 +19,7 @@ use std::{
     cell::RefCell,
     collections::VecDeque,
     io::{self, BufRead, BufReader, Cursor, Read, Write},
+    net::Shutdown,
     os::unix::net::UnixStream,
     path::Path,
     rc::Rc,
@@ -594,6 +595,42 @@ fn session_initializes_notifies_and_pings_over_unix_stream_pair() {
         session.close();
         server.join().unwrap();
     });
+}
+
+#[test]
+fn session_eof_mid_ping_reply_poisons_without_replay() {
+    let (client_stream, server_stream) = UnixStream::pair().unwrap();
+    let timeout = Some(process::TIMEOUT);
+    for stream in [&client_stream, &server_stream] {
+        stream.set_read_timeout(timeout).unwrap();
+        stream.set_write_timeout(timeout).unwrap();
+    }
+    let mut peer = BufReader::new(server_stream);
+    write_server_frame(&mut peer, &init_reply(1, INIT_RESULT));
+    peer.get_mut().write_all(&reply(2)).unwrap();
+    peer.get_mut().flush().unwrap();
+    peer.get_mut().shutdown(Shutdown::Write).unwrap();
+
+    let reader = BufReader::new(client_stream.try_clone().unwrap());
+    let mut session = Session::new(LineTransport::new(reader, client_stream));
+    session.initialize().unwrap();
+    assert_eq!(session.ping().unwrap_err(), PingError::Transport);
+    assert_eq!(session.ping().unwrap_err(), PingError::Transport);
+    drop(session);
+
+    let mut wire = Vec::new();
+    peer.by_ref()
+        .take(MAX_RESPONSE_BYTES as u64 + 1)
+        .read_to_end(&mut wire)
+        .unwrap();
+    assert!(wire.len() <= MAX_RESPONSE_BYTES);
+    let mut expected = init_request(1);
+    expected.push(b'\n');
+    expected.extend_from_slice(INIT_NOTIFY);
+    expected.push(b'\n');
+    expected.extend_from_slice(&ping_request(2));
+    expected.push(b'\n');
+    assert_eq!(wire, expected);
 }
 
 #[test]
