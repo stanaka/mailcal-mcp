@@ -424,6 +424,23 @@ fn write_server_frame(reader: &mut BufReader<UnixStream>, payload: &[u8]) {
     stream.flush().unwrap();
 }
 
+fn peer_handshake(reader: &mut BufReader<UnixStream>) {
+    let init = read_server_frame(reader);
+    assert_eq!(init["method"], "initialize");
+    assert_eq!(init["id"], 1);
+    write_server_frame(reader, &init_reply(1, INIT_RESULT));
+    let notification = read_server_frame(reader);
+    assert_eq!(notification["method"], "notifications/initialized");
+    assert!(notification.get("id").is_none());
+}
+
+fn reply_peer_ping(reader: &mut BufReader<UnixStream>, id: u64) {
+    let ping = read_server_frame(reader);
+    assert_eq!(ping["method"], "ping");
+    assert_eq!(ping["id"], id);
+    write_server_frame(reader, &reply(id));
+}
+
 #[test]
 fn line_transport_fragments_coalesces_and_preserves_frames() {
     let mut transport = LineTransport::new(
@@ -568,22 +585,80 @@ fn session_initializes_notifies_and_pings_over_unix_stream_pair() {
     thread::scope(|scope| {
         let server = scope.spawn(move || {
             let mut reader = BufReader::new(server_stream);
-            let init = read_server_frame(&mut reader);
-            assert_eq!(init["method"], "initialize");
-            assert_eq!(init["id"], 1);
-            write_server_frame(&mut reader, &init_reply(1, INIT_RESULT));
-            let notification = read_server_frame(&mut reader);
-            assert_eq!(notification["method"], "notifications/initialized");
-            assert!(notification.get("id").is_none());
-            let ping = read_server_frame(&mut reader);
-            assert_eq!(ping["method"], "ping");
-            write_server_frame(&mut reader, &reply(ping["id"].as_u64().unwrap()));
+            peer_handshake(&mut reader);
+            reply_peer_ping(&mut reader, 2);
         });
         let mut session = Session::new(LineTransport::new(reader, client_stream));
         session.initialize().unwrap();
         assert!(session.ping().unwrap().is_empty());
         session.close();
         server.join().unwrap();
+    });
+}
+
+#[test]
+fn concurrent_unix_sessions_isolate_failure_and_restart_handshake_ids() {
+    let timeout = Duration::from_secs(5);
+    let pair = || {
+        let (client, server) = UnixStream::pair().unwrap();
+        for stream in [&client, &server] {
+            stream.set_read_timeout(Some(timeout)).unwrap();
+            stream.set_write_timeout(Some(timeout)).unwrap();
+        }
+        (client, server)
+    };
+    let (client_a, server_a) = pair();
+    let (client_b, server_b) = pair();
+
+    thread::scope(|scope| {
+        let peer_a = scope.spawn(move || {
+            let mut reader = BufReader::new(server_a);
+            peer_handshake(&mut reader);
+            reply_peer_ping(&mut reader, 2);
+            reader
+        });
+        let peer_b = scope.spawn(move || {
+            let mut reader = BufReader::new(server_b);
+            peer_handshake(&mut reader);
+            reply_peer_ping(&mut reader, 2);
+            reply_peer_ping(&mut reader, 3);
+        });
+        let session_a = scope.spawn(move || {
+            let reader = BufReader::new(client_a.try_clone().unwrap());
+            let mut session = Session::new(LineTransport::new(reader, client_a));
+            session.initialize().unwrap();
+            assert!(session.ping().unwrap().is_empty());
+            session
+        });
+        let session_b = scope.spawn(move || {
+            let reader = BufReader::new(client_b.try_clone().unwrap());
+            let mut session = Session::new(LineTransport::new(reader, client_b));
+            session.initialize().unwrap();
+            assert!(session.ping().unwrap().is_empty());
+            session
+        });
+
+        let mut session_a = session_a.join().unwrap();
+        let mut session_b = session_b.join().unwrap();
+        drop(peer_a.join().unwrap());
+        assert_eq!(session_a.ping().unwrap_err(), PingError::Transport);
+        assert!(session_b.ping().unwrap().is_empty());
+        peer_b.join().unwrap();
+    });
+
+    let (client, server) = pair();
+    thread::scope(|scope| {
+        let peer = scope.spawn(move || {
+            let mut reader = BufReader::new(server);
+            peer_handshake(&mut reader);
+            reply_peer_ping(&mut reader, 2);
+        });
+        let reader = BufReader::new(client.try_clone().unwrap());
+        let mut session = Session::new(LineTransport::new(reader, client));
+        session.initialize().unwrap();
+        assert!(session.ping().unwrap().is_empty());
+        session.close();
+        peer.join().unwrap();
     });
 }
 
